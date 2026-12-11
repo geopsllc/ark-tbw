@@ -39,7 +39,7 @@ It can, by combining two things the API does have:
    the window). A JSON-RPC batch counts as one request against the gateway's rate limit; a
    batch of 300 balances works.
 
-So ark-tbw replays the events to keep every voter's balance, and at **every own block within
+So ark-tbw replays the events to keep every voter's balance, and at **every forged block within
 the window** it reads all voters' balances at that block in one batched call and compares.
 Live following is therefore exact by construction: anything the events miss is corrected from
 the node, with a warning that names the wallet and the difference.
@@ -54,10 +54,10 @@ voter's balance with the node's and repairs any difference, so it cannot carry f
 
 | what | request | volume |
 |---|---|---|
-| your proposed blocks | `/validators/{you}/blocks?number.from&number.to` | one page per 100 own blocks |
+| your forged blocks | `/validators/{you}/blocks?number.from&number.to` | one page per 100 forged blocks |
 | all transactions with receipts and logs | `/transactions?timestamp.from&timestamp.to&fullReceipt=true` | the whole testnet has a few hundred |
 | blocks proposed by voters that are validators | as the first row, per such voter | rare |
-| voter balances at each own block within 256 blocks of the tip | one JSON-RPC batch of `eth_getBalance` | one call per own block (~9 minutes) |
+| voter balances at each forged block within 256 blocks of the tip | one JSON-RPC batch of `eth_getBalance` | one call per forged block (~9 minutes) |
 
 The transaction range is split until each part fits a single page (no rows lost or repeated
 across page boundaries) and every part's row count is checked against the API's total.
@@ -76,7 +76,7 @@ repaired.
 
 Measured on testnet (public gateway): an install 7,000 blocks back, before the validator had
 even registered, caught up in 13 s; the two voters were brought in from their vote logs, the
-last three own blocks were checked against the node (0 differences) and the reconcile matched.
+last three forged blocks were checked against the node (0 differences) and the reconcile matched.
 Two installs of the same 21-voter validator, one at the tip (balances from the node) and one
 3,000 blocks back (balances from events), ended with byte-identical balances and identical
 per-voter amounts.
@@ -117,7 +117,7 @@ gas plus 50 to each multipayment.
 | 9 | custom rates edited by hand in the database, prompted from stdin | `[share.custom]` in the config; limited to 100% so the keep never goes negative |
 | 10 | changing the share means editing the config and restarting; old and new share mix inside a cycle with no record | `ark-tbw share set P [--from-height H]` applies from an exact block while running; every block records the share it used |
 | 11 | vote and unvote in the same block compared by timestamp: equal timestamps count as not voting even if the last action was a vote | events are ordered by block, then by their position in the block (`transactionIndex`) |
-| 12 | balances are rebuilt from the transaction table only | events replayed, and every own block within the node's 256-block history checked against the node's balances |
+| 12 | balances are rebuilt from the transaction table only | events replayed, and every forged block within the node's 256-block history checked against the node's balances |
 | 13 | blocks are processed at the tip | only blocks `network.confirmations` deep are processed; if a processed block's hash changes, the service stops (exit 2) instead of paying twice |
 
 ### Payouts
@@ -133,7 +133,7 @@ gas plus 50 to each multipayment.
 | 20 | only the last transaction's records are stored for multipayments | every payment of every transaction is stored |
 | 21 | the fee formula over-estimates size and `quit()`s when the reserve cannot cover fees | the keep is charged gas limit × price at signing and refunded to gas used × price on confirmation; a short keep becomes fee debt paid off by later blocks; payouts are postponed if the wallet balance is short |
 | 22 | nonce read from the confirmed wallet only: payments while older transactions sit in the pool collide | payouts wait while the wallet has unconfirmed transactions |
-| 23 | when the interval is crossed while catching up, `block_count % interval` stages several payouts in a row | a block-count payout stops processing at the exact block, so each payout covers exactly `every_blocks` own blocks |
+| 23 | when the interval is crossed while catching up, `block_count % interval` stages several payouts in a row | a block-count payout stops processing at the exact block, so each payout covers exactly `every_blocks` forged blocks |
 | 24 | no way to cancel stuck transactions safely | `ark-tbw cancel-payout ID` sends a zero-value self-transfer at a higher gas price on each pending nonce: whichever transaction takes a nonce wins, and payments whose nonce went to the cancel return to the ledger |
 | 24a | (Mainsail) a multipayment recipient that cannot receive with the contract's gas stipend silently gets nothing | the receipt's `Payment(…, success)` logs are read per recipient: a failed amount returns to the voter's unpaid balance and the recipient is paid by its own transfer from then on; if that fails too it is skipped until redirected (`ark-tbw payees`) |
 | 24b | (Mainsail) a transaction that reverts still costs gas | a reverted payout transaction returns all its payments to the ledger; the keep pays the gas |

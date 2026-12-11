@@ -59,7 +59,7 @@ whitelist = []      # when not empty, only these voters are paid
 [payout]
 # false = shadow mode: everything is computed and recorded, nothing is sent
 enabled = true
-# Pay after this many of your own proposed blocks. With 53 validators and ~10 s blocks you
+# Pay after this many of your forged blocks. With 53 validators and ~10 s blocks you
 # propose about one block in 9 minutes: 160 is about a day...
 every_blocks = 160
 # ...and/or at these UTC times

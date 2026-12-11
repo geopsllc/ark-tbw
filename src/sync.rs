@@ -1,5 +1,5 @@
 //! The chain follower for Mainsail, event driven. For a height range it reads only:
-//!   - the validator's own proposed blocks,
+//!   - the validator's forged blocks,
 //!   - every transaction by timestamp, with its receipt and logs,
 //!   - blocks proposed by voters that are validators themselves (reward + fees are balance).
 //! Each block and its transactions share one timestamp, so ordering transactions against our
@@ -10,13 +10,13 @@
 //! consensus contract's Voted/Unvoted logs.
 //!
 //! The REST API has no historical balances, but the node's JSON-RPC keeps account history for
-//! the last 256 blocks. Every own block within that window is checked against the node: one
+//! the last 256 blocks. Every forged block within that window is checked against the node: one
 //! batched eth_getBalance for all voters at that block. A difference (native value moved by a
 //! third-party contract, which no log shows) is logged and the node's value is used. So live
 //! following is exact; only a catch-up older than the window relies on the events alone, and
 //! the reconcile at the tip shows anything that slipped through there.
 //!
-//! Each own block is split by the votes as they stood after that block.
+//! Each forged block is split by the votes as they stood after that block.
 
 use crate::alloc::{self, VoterIn};
 use crate::api::{Api, Block, Tx, Wallet, HISTORY_SAFE};
@@ -184,7 +184,7 @@ pub struct Engine<'a> {
 pub struct ChunkResult {
     pub height: u64,
     pub own_blocks: u64,
-    /// own blocks checked against the node's balances / wallets corrected at them
+    /// forged blocks checked against the node's balances / wallets corrected at them
     pub verified: u64,
     pub corrected: u64,
     pub payout_due: bool,
@@ -233,7 +233,7 @@ impl<'a> Engine<'a> {
         }
     }
 
-    /// Process the next chunk up to `target`. Stops right after the own block that makes a
+    /// Process the next chunk up to `target`. Stops right after the forged block that makes a
     /// block-count payout due, so each payout covers an exact range of blocks.
     pub fn sync_chunk(&mut self, target: u64) -> Result<Option<ChunkResult>> {
         if self.last_height >= target {
@@ -258,7 +258,7 @@ impl<'a> Engine<'a> {
         r.map(Some)
     }
 
-    /// Check the voters' balances after own block `height` against the node's account history
+    /// Check the voters' balances after forged block `height` against the node's account history
     /// and use the node's where they differ. None when the block is outside the node's window.
     fn verify(&mut self, height: u64) -> Result<Option<u64>> {
         if self.tip_hint > height + HISTORY_SAFE {

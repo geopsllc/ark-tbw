@@ -389,7 +389,7 @@ impl Config {
         at.sort();
         at.dedup();
         if p.every_blocks == 0 && at.is_empty() {
-            bail!("set payout.every_blocks (own proposed blocks between payouts) and/or payout.at (UTC times)");
+            bail!("set payout.every_blocks (forged blocks between payouts) and/or payout.at (UTC times)");
         }
         if p.memo.trim().len() > 255 || keep.iter().any(|k| k.memo.trim().len() > 255) {
             bail!("memos are limited to 255 bytes");
