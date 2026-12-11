@@ -404,7 +404,10 @@ fn cmd_status(cfg: &Config) -> Result<()> {
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    println!("unpaid       voters {} {s}, keep {} {s}", fmt_ark(vu as i128), fmt_ark(ku as i128), s = sym());
+    let own_unpaid = own_since_payout(&conn, lp)?;
+    let (vu, ku) = (vu + own_unpaid, ku - own_unpaid);
+    let own_note = if own_unpaid > 0 { format!(" ({} to your own voting wallets)", fmt_ark(own_unpaid as i128)) } else { String::new() };
+    println!("unpaid       {} {s} to voters{own_note} · keep {} {s}", fmt_ark(vu as i128), fmt_ark(ku as i128), s = sym());
     let voting: i64 = conn.query_row("SELECT COUNT(*) FROM wallets WHERE voting=1", [], |r| r.get(0))?;
     println!("voters       {voting}");
     let blocked: i64 = conn.query_row("SELECT COUNT(*) FROM payees WHERE mode='blocked'", [], |r| r.get(0))?;
@@ -443,6 +446,12 @@ fn cmd_status_json(cfg: &Config) -> Result<()> {
     let out = status_json(cfg, &conn, db::is_locked(&cfg.data_dir))?;
     println!("{}", serde_json::to_string_pretty(&out)?);
     Ok(())
+}
+
+/// The voters' share earned by the operator's own voting wallets since the last payout: it is
+/// credited to the keep account, so it is moved from the keep to the voters when reporting.
+fn own_since_payout(conn: &Connection, last_payout: u64) -> Result<i64> {
+    Ok(conn.query_row("SELECT COALESCE(SUM(to_own),0) FROM blocks WHERE height > ?1", params![last_payout as i64], |r| r.get(0))?)
 }
 
 fn status_json(cfg: &Config, conn: &Connection, running: bool) -> Result<serde_json::Value> {
@@ -486,14 +495,18 @@ fn status_json(cfg: &Config, conn: &Connection, running: bool) -> Result<serde_j
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
+    // The own share earned since the last payout sits in the keep account, but belongs to the voters' share.
+    let own_unpaid = own_since_payout(conn, lp)?;
+    let (vu, ku) = (vu + own_unpaid, ku - own_unpaid);
 
     // The validator's forged blocks and how each was split.
-    let mut st = conn.prepare("SELECT height, ts, reward, fee, voter_bps, voters, to_voters, to_keep FROM blocks ORDER BY height DESC LIMIT 5")?;
+    let mut st = conn.prepare("SELECT height, ts, reward, fee, voter_bps, voters, to_voters, to_keep, to_own FROM blocks ORDER BY height DESC LIMIT 5")?;
     let recent: Vec<Value> = st
         .query_map([], |r| {
             Ok(json!({
                 "height": r.get::<_, i64>(0)?, "at": r.get::<_, i64>(1)?, "reward": base_units(r.get(2)?), "fee": base_units(r.get(3)?),
                 "share_bp": r.get::<_, i64>(4)?, "voters": r.get::<_, i64>(5)?, "payout": base_units(r.get(6)?), "kept": base_units(r.get(7)?),
+                "own": base_units(r.get(8)?),
             }))
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -504,23 +517,20 @@ fn status_json(cfg: &Config, conn: &Connection, running: bool) -> Result<serde_j
     });
 
     // Payout periods: the blocks after one payout's height up to the next. The open one first.
-    // expected = the voters' share of those blocks; owed = what of it the voter accounts
-    // earned (the rest went to the keep: the validator's own vote, a voting keep address,
-    // voters set to "keep").
+    // expected = the voters' share of those blocks; own = the part of it earned by the operator's
+    // own voting wallets (credited to the keep); paid = what voter accounts were paid plus own.
     let period = |from: u64, to: u64| -> Result<(i64, i64, i64, Option<i64>)> {
         Ok(conn.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(to_voters),0),
-                    (SELECT COALESCE(SUM(al.amount),0) FROM allocations al JOIN accounts a ON a.address=al.address AND a.kind='voter' WHERE al.height > ?1 AND al.height <= ?2),
-                    MIN(ts) FROM blocks WHERE height > ?1 AND height <= ?2",
+            "SELECT COUNT(*), COALESCE(SUM(to_voters),0), COALESCE(SUM(to_own),0), MIN(ts) FROM blocks WHERE height > ?1 AND height <= ?2",
             params![from as i64, to as i64],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?)
     };
     let mut periods = Vec::new();
-    let (n, expected, owed, first) = period(lp, last)?;
+    let (n, expected, own, first) = period(lp, last)?;
     periods.push(json!({
         "from_height": lp + 1, "to_height": last, "start": first, "end": Value::Null, "status": "open", "mode": Value::Null, "payout_id": Value::Null,
-        "blocks": n, "expected": base_units(expected), "owed": base_units(owed), "paid": "0", "voters": 0,
+        "blocks": n, "expected": base_units(expected), "own": base_units(own), "paid": "0", "voters": 0,
     }));
     let mut st = conn.prepare(
         "SELECT p.id, p.created_at, p.height, p.mode, p.status,
@@ -535,10 +545,11 @@ fn status_json(cfg: &Config, conn: &Connection, running: bool) -> Result<serde_j
         .collect::<rusqlite::Result<_>>()?;
     for (id, at, h, mode, status, prev, paid, voters) in rows {
         let from = prev.map(|p| p as u64).unwrap_or(start).min(h as u64);
-        let (n, expected, owed, first) = period(from, h as u64)?;
+        let (n, expected, own, first) = period(from, h as u64)?;
+        let paid = paid + if status == "done" { own } else { 0 };
         periods.push(json!({
             "from_height": from + 1, "to_height": h, "start": first, "end": at * 1000, "status": status, "mode": mode, "payout_id": id,
-            "blocks": n, "expected": base_units(expected), "owed": base_units(owed), "paid": base_units(paid), "voters": voters,
+            "blocks": n, "expected": base_units(expected), "own": base_units(own), "paid": base_units(paid), "voters": voters,
         }));
     }
 
@@ -555,7 +566,9 @@ fn status_json(cfg: &Config, conn: &Connection, running: bool) -> Result<serde_j
                 (SELECT COUNT(*) FROM payout_items i JOIN accounts a ON a.address=i.account WHERE i.payout_id=p.id AND a.kind='voter'),
                 COALESCE((SELECT SUM(i.amount) FROM payout_items i WHERE i.payout_id=p.id),0),
                 COALESCE((SELECT SUM(i.amount) FROM payout_items i JOIN accounts a ON a.address=i.account WHERE i.payout_id=p.id AND a.kind='voter'),0),
-                COALESCE((SELECT SUM(s.fee) FROM slots s WHERE s.payout_id=p.id),0)
+                COALESCE((SELECT SUM(s.fee) FROM slots s WHERE s.payout_id=p.id),0),
+                COALESCE((SELECT SUM(b.to_own) FROM blocks b WHERE b.height <= p.height
+                          AND b.height > COALESCE((SELECT MAX(q.height) FROM payouts q WHERE q.id < p.id), -1)),0)
          FROM payouts p ORDER BY p.id DESC LIMIT 5",
     )?;
     let payouts: Vec<Value> = st
@@ -563,7 +576,8 @@ fn status_json(cfg: &Config, conn: &Connection, running: bool) -> Result<serde_j
             Ok(json!({
                 "id": r.get::<_, i64>(0)?, "at": r.get::<_, i64>(1)? * 1000, "height": r.get::<_, i64>(2)?, "mode": r.get::<_, String>(3)?,
                 "status": r.get::<_, String>(4)?, "reason": r.get::<_, String>(5)?, "voters": r.get::<_, i64>(6)?,
-                "total": base_units(r.get(7)?), "to_voters": base_units(r.get(8)?), "fees": base_units(r.get(9)?),
+                "total": base_units(r.get(7)?), "to_voters": base_units(r.get::<_, i64>(8)? + r.get::<_, i64>(10)?), "own": base_units(r.get(10)?),
+                "fees": base_units(r.get(9)?),
             }))
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -681,13 +695,23 @@ fn cmd_unblock(cfg: &Config, address: &str) -> Result<()> {
 
 fn cmd_blocks(cfg: &Config, limit: usize) -> Result<()> {
     let conn = open_db(cfg)?;
-    let mut st = conn.prepare("SELECT height, ts, reward + fee, voter_bps, voters, to_voters, to_keep FROM blocks ORDER BY height DESC LIMIT ?1")?;
-    let rows = st.query_map(params![limit as i64], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?, r.get::<_, i64>(5)?, r.get::<_, i64>(6)?)))?;
-    println!("{:>10}  {:<20} {:>12} {:>7} {:>6} {:>14} {:>14}", "height", "time (UTC)", "reward", "share", "voters", "shared", "kept");
+    let mut st = conn.prepare("SELECT height, ts, reward + fee, voter_bps, voters, to_voters, to_keep, to_own FROM blocks ORDER BY height DESC LIMIT ?1")?;
+    let rows = st.query_map(params![limit as i64], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?, r.get::<_, i64>(5)?, r.get::<_, i64>(6)?, r.get::<_, i64>(7)?))
+    })?;
+    // "shared" is the voters' share, including what your own voting wallets earned ("own of it")
+    println!("{:>10}  {:<20} {:>12} {:>7} {:>6} {:>14} {:>14} {:>14}", "height", "time (UTC)", "reward", "share", "voters", "shared", "own of it", "kept");
     for r in rows {
-        let (h, ts, total, bps, n, v, res) = r?;
+        let (h, ts, total, bps, n, v, res, own) = r?;
         let t = chrono::DateTime::from_timestamp_millis(ts).map(|d| d.format("%Y-%m-%d %H:%M:%S").to_string()).unwrap_or_default();
-        println!("{h:>10}  {t:<20} {:>12} {:>7} {n:>6} {:>14} {:>14}", fmt_ark(total as i128), fmt_pct(bps as u64), fmt_ark(v as i128), fmt_ark(res as i128));
+        println!(
+            "{h:>10}  {t:<20} {:>12} {:>7} {n:>6} {:>14} {:>14} {:>14}",
+            fmt_ark(total as i128),
+            fmt_pct(bps as u64),
+            fmt_ark(v as i128),
+            fmt_ark(own as i128),
+            fmt_ark(res as i128)
+        );
     }
     Ok(())
 }
@@ -942,31 +966,36 @@ mod tests {
 
     #[test]
     fn status_json_shape() {
-        let t = "[network]\napi=\"https://testnet.mainsailhq.com/api\"\n[validator]\nname=\"geop5\"\n[share]\npercent=60\nkeep_address=\"0x1111111111111111111111111111111111111111\"\n[payout]\nevery_blocks=10\nat=[\"12:00\"]\nenabled=false\n";
-        let c = Config::parse(t, std::path::Path::new("/tmp/c.toml")).unwrap();
+        // 80% share; the keep address votes too, so a quarter of the voters' share is credited to
+        // the keep: it must still read as paid to voters (80/20), with that part shown as own.
+        let k = "0x1111111111111111111111111111111111111111";
+        let t = format!("[network]\napi=\"https://testnet.mainsailhq.com/api\"\n[validator]\nname=\"geop5\"\n[share]\npercent=80\ninclude_self=true\nkeep_address=\"{k}\"\n[payout]\nevery_blocks=10\nat=[\"12:00\"]\nenabled=false\n");
+        let c = Config::parse(&t, std::path::Path::new("/tmp/c.toml")).unwrap();
         let path = std::env::temp_dir().join(format!("ark-tbw-status-json-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let conn = db::open(&path).unwrap();
         let v = "0x2222222222222222222222222222222222222222";
-        for (k, val) in [
+        for (key, val) in [
             ("username", "geop5"), ("validator_address", "0x9999999999999999999999999999999999999999"), ("validator_public_key", "02ab"),
             ("chain_id", "11812"), ("start_height", "100"), ("last_height", "300"), ("last_ts", "1765000000000"),
             ("last_payout_height", "200"), ("last_payout_time", "1764990000"), ("last_check", "1764999000 2"),
         ] {
-            db::set(&conn, k, val).unwrap();
+            db::set(&conn, key, val).unwrap();
         }
+        // each block: 2 TARK, 1.6 to voters (1.2 to v, 0.4 to the voting keep address), 0.4 kept
         conn.execute_batch(&format!(
-            "INSERT INTO blocks VALUES(150,'a',1764980000000,800000000,100,6000,3,100,480000060,320000040);
-             INSERT INTO blocks VALUES(250,'b',1764995000000,800000000,0,6000,3,100,480000000,320000000);
-             INSERT INTO accounts VALUES('{v}','voter',480000000,480000060);
-             INSERT INTO accounts VALUES('0x1111111111111111111111111111111111111111','keep',-5,320000040);
+            "INSERT INTO blocks(height,id,ts,reward,fee,voter_bps,voters,weight,to_voters,to_keep,to_own) VALUES(150,'a',1764980000000,200000000,0,8000,2,4,160000000,40000000,40000000);
+             INSERT INTO blocks(height,id,ts,reward,fee,voter_bps,voters,weight,to_voters,to_keep,to_own) VALUES(250,'b',1764995000000,200000000,0,8000,2,4,160000000,40000000,40000000);
+             INSERT INTO accounts VALUES('{v}','voter',120000000,120000000);
+             INSERT INTO accounts VALUES('{k}','keep',80000000,80000000);
              INSERT INTO wallets VALUES('{v}',NULL,'1000',1,0,100);
-             INSERT INTO allocations VALUES(150,'{v}',75,360000045);
-             INSERT INTO allocations VALUES(150,'0x1111111111111111111111111111111111111111',0,440000055);
-             INSERT INTO allocations VALUES(250,'{v}',100,480000000);
+             INSERT INTO allocations VALUES(150,'{v}',3,120000000);
+             INSERT INTO allocations VALUES(150,'{k}',0,40000000);
+             INSERT INTO allocations VALUES(250,'{v}',3,120000000);
+             INSERT INTO allocations VALUES(250,'{k}',0,40000000);
              INSERT INTO payouts VALUES(1,1764990000,200,'live','done','every 10 blocks');
-             INSERT INTO payout_items VALUES(1,'{v}','{v}',480000060,7,'paid');
-             INSERT INTO payout_items VALUES(1,'0x1111111111111111111111111111111111111111','0x1111111111111111111111111111111111111111',320000040,7,'paid');
+             INSERT INTO payout_items VALUES(1,'{v}','{v}',120000000,7,'paid');
+             INSERT INTO payout_items VALUES(1,'{k}','{k}',80000000,7,'paid');
              INSERT INTO slots(nonce,payout_id,fee,status) VALUES(7,1,2450000,'confirmed');
              INSERT INTO share_changes VALUES(400,5500,0);"
         ))
@@ -979,33 +1008,40 @@ mod tests {
         assert_eq!(j["symbol"], "TARK");
         assert_eq!(j["live"], false);
         assert_eq!(j["indexed"]["height"], 300);
-        assert_eq!(j["terms"]["share_bp"], 6000);
-        assert_eq!(j["terms"]["keep_bp"], 4000);
-        assert_eq!(j["terms"]["keep_address"], "0x1111111111111111111111111111111111111111");
+        assert_eq!(j["terms"]["share_bp"], 8000);
+        assert_eq!(j["terms"]["keep_bp"], 2000);
+        assert_eq!(j["terms"]["keep_address"], k);
         assert_eq!(j["terms"]["at"][0], "12:00");
         assert_eq!(j["pending_terms"][0]["share_bp"], 5500);
         assert_eq!(j["next_payout"]["own_blocks"], 1);
         assert_eq!(j["next_payout"]["blocks_left"], 9);
         assert_eq!(j["last_check"]["at"], 1764999000000i64);
         assert_eq!(j["last_check"]["changes"], 2);
-        assert_eq!(j["unpaid"]["voters"], "4800000000000000000");
-        assert_eq!(j["unpaid"]["keep"], "-50000000000");
+        // unpaid (block 250): 1.6 to voters including the keep address's 0.4, keep 0.4
+        assert_eq!(j["unpaid"]["voters"], "1600000000000000000");
+        assert_eq!(j["unpaid"]["keep"], "400000000000000000");
         assert_eq!(j["blocks"]["count"], 2);
         assert_eq!(j["blocks"]["recent"][0]["height"], 250);
-        assert_eq!(j["blocks"]["recent"][1]["payout"], "4800000600000000000");
+        assert_eq!(j["blocks"]["recent"][0]["payout"], "1600000000000000000");
+        assert_eq!(j["blocks"]["recent"][0]["own"], "400000000000000000");
+        assert_eq!(j["blocks"]["recent"][0]["kept"], "400000000000000000");
         assert_eq!(j["periods"][0]["status"], "open");
         assert_eq!(j["periods"][0]["blocks"], 1);
+        assert_eq!(j["periods"][0]["paid"], "0");
         assert_eq!(j["periods"][1]["payout_id"], 1);
         assert_eq!(j["periods"][1]["from_height"], 101);
-        assert_eq!(j["periods"][1]["expected"], "4800000600000000000");
-        // A quarter of block 150's voter share went to the keep (the validator's own vote).
-        assert_eq!(j["periods"][1]["owed"], "3600000450000000000");
-        assert_eq!(j["periods"][0]["owed"], "4800000000000000000");
-        assert_eq!(j["periods"][1]["paid"], "4800000600000000000");
+        assert_eq!(j["periods"][1]["expected"], "1600000000000000000");
+        assert_eq!(j["periods"][1]["own"], "400000000000000000");
+        assert_eq!(j["periods"][1]["paid"], "1600000000000000000");
+        assert!(j["periods"][1].get("owed").is_none());
         assert_eq!(j["periods"][1]["voters"], 1);
         assert_eq!(j["paid"]["count"], 1);
-        assert_eq!(j["paid"]["total"], "8000001000000000000");
+        assert_eq!(j["paid"]["total"], "2000000000000000000");
         assert_eq!(j["paid"]["fees"], "24500000000000000");
+        // 80/20: 1.6 of the 2 paid went to voters, 0.4 of it to the voting keep address
+        assert_eq!(j["payouts"][0]["total"], "2000000000000000000");
+        assert_eq!(j["payouts"][0]["to_voters"], "1600000000000000000");
+        assert_eq!(j["payouts"][0]["own"], "400000000000000000");
         assert_eq!(j["payouts"][0]["voters"], 1);
         assert_eq!(j["payouts"][0]["at"], 1764990000000i64);
         assert_eq!(j["settling"], 0);

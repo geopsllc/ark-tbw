@@ -420,7 +420,7 @@ impl<'a> Engine<'a> {
         let mut changed: BTreeSet<&str> = BTreeSet::new();
         for (block, bps, s) in &splits {
             tx.execute(
-                "INSERT OR REPLACE INTO blocks(height,id,ts,reward,fee,voter_bps,voters,weight,to_voters,to_keep) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                "INSERT OR REPLACE INTO blocks(height,id,ts,reward,fee,voter_bps,voters,weight,to_voters,to_keep,to_own) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
                 params![
                     block.height as i64,
                     block.id,
@@ -431,7 +431,8 @@ impl<'a> Engine<'a> {
                     s.voters.iter().filter(|o| o.amount > 0).count() as i64,
                     s.total_weight as i64,
                     s.to_voters as i64,
-                    s.keep[0].1 as i64
+                    s.keep[0].1 as i64,
+                    s.own as i64
                 ],
             )?;
             let mut ins = tx.prepare_cached("INSERT OR REPLACE INTO allocations(height,address,weight,amount) VALUES(?1,?2,?3,?4)")?;

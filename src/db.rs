@@ -51,7 +51,8 @@ CREATE TABLE IF NOT EXISTS blocks (
   voters INTEGER NOT NULL,      -- voters paid for this block
   weight INTEGER NOT NULL,      -- total weight the voter share was divided by
   to_voters INTEGER NOT NULL,
-  to_keep INTEGER NOT NULL
+  to_keep INTEGER NOT NULL,
+  to_own INTEGER NOT NULL DEFAULT 0  -- part of to_voters earned by the operator's own voting wallets (credited to the keep)
 );
 
 CREATE TABLE IF NOT EXISTS allocations (
@@ -134,6 +135,7 @@ pub fn open(path: &Path) -> Result<Connection> {
     c.pragma_update(None, "journal_mode", "WAL")?;
     c.pragma_update(None, "synchronous", "FULL")?;
     c.execute_batch(SCHEMA)?;
+    add_to_own(&c)?;
     let v: Option<String> = c.query_row("SELECT value FROM meta WHERE key='schema'", [], |r| r.get(0)).optional()?;
     match v {
         None => {
@@ -149,6 +151,22 @@ pub fn open(path: &Path) -> Result<Connection> {
         _ => {}
     }
     Ok(c)
+}
+
+/// Databases from before blocks.to_own: add it and work it out from the allocations. The voter
+/// share that no voter account received went to the keep through an own voting wallet.
+fn add_to_own(c: &Connection) -> Result<()> {
+    let has: bool = c.query_row("SELECT COUNT(*) FROM pragma_table_info('blocks') WHERE name='to_own'", [], |r| r.get::<_, i64>(0))? > 0;
+    if has {
+        return Ok(());
+    }
+    c.execute_batch(
+        "BEGIN;
+         ALTER TABLE blocks ADD COLUMN to_own INTEGER NOT NULL DEFAULT 0;
+         UPDATE blocks SET to_own = MAX(0, to_voters - (SELECT COALESCE(SUM(al.amount),0) FROM allocations al JOIN accounts a ON a.address=al.address AND a.kind='voter' WHERE al.height=blocks.height));
+         COMMIT;",
+    )?;
+    Ok(())
 }
 
 pub fn now() -> i64 {
@@ -288,4 +306,32 @@ pub fn set_payee(c: &Connection, address: &str, mode: &str, reason: &str) -> Res
         params![address, mode, reason, now()],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn to_own_is_added_to_older_databases() {
+        let path = std::env::temp_dir().join(format!("ark-tbw-to-own-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            // a database from before to_own: block 7 paid 3 to a voter and 1 to the voting keep address
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(&SCHEMA.replace(",\n  to_own INTEGER NOT NULL DEFAULT 0  -- part of to_voters earned by the operator's own voting wallets (credited to the keep)", "")).unwrap();
+            c.execute_batch(&format!(
+                "INSERT INTO meta VALUES('schema','{SCHEMA_VERSION}'); INSERT INTO meta VALUES('chain','{CHAIN}');
+                 INSERT INTO blocks VALUES(7,'a',1,8,0,5000,2,4,4,4);
+                 INSERT INTO accounts VALUES('0xv','voter',3,0); INSERT INTO accounts VALUES('0xk','keep',5,0);
+                 INSERT INTO allocations VALUES(7,'0xv',3,3); INSERT INTO allocations VALUES(7,'0xk',0,4);"
+            ))
+            .unwrap();
+        }
+        let c = open(&path).unwrap();
+        let own: i64 = c.query_row("SELECT to_own FROM blocks WHERE height=7", [], |r| r.get(0)).unwrap();
+        drop(c);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(own, 1);
+    }
 }
