@@ -201,7 +201,12 @@ ark-tbw pay-now             # pay out now instead of waiting for the next trigge
 payouts, for monitoring tools. It reads only the database (no network calls). Amounts are strings
 in the chain's base unit (arktoshi: 8 decimals, as `decimals` says); they can be negative only for
 the keep's unpaid balance (fee debt). Times are unix milliseconds. Fields may be added, never
-renamed or removed.
+renamed or removed (the one exception: `periods[].owed`, replaced by `own` in 0.1.7).
+
+Your own voting wallets (the validator wallet when it votes for itself with
+`share.include_self`, or a keep address that votes) earn their part of the voters' share like
+any voter, but it is credited to the keep. Status counts it as paid to voters, so an 80% share
+reads 80/20, and shows that part separately as `own`.
 
 | field | |
 |---|---|
@@ -216,11 +221,11 @@ renamed or removed.
 | `last_check` | hourly voter check: `at`, `changes` (wallets repaired); `null` before the first |
 | `settling`, `in_flight` | payouts still confirming; their unconfirmed transactions |
 | `voters` | wallets voting now |
-| `unpaid` | `voters`, `keep` |
-| `blocks` | `count` of forged blocks processed since `since_height`, and the last 5 as `recent`: `height`, `at`, `reward`, `fee`, `share_bp`, `voters`, `payout` (to voters), `kept` |
-| `periods` | the blocks between payouts, newest first; the first is the `open` one since the last payout. `from_height`, `to_height`, `start` (first block), `end` (payout time), `status` (`open`/`pending`/`done`), `mode` (`live`/`shadow`), `payout_id`, `blocks`, `expected` (voter share of those blocks), `owed` (what of it the voters earned; the rest went to the keep: the validator's own vote, a voting keep address, voters set to `keep`), `paid` (to voters in that payout, carried-over balances included), `voters` (paid) |
+| `unpaid` | `voters` (including your own voting wallets' part since the last payout), `keep` (without it) |
+| `blocks` | `count` of forged blocks processed since `since_height`, and the last 5 as `recent`: `height`, `at`, `reward`, `fee`, `share_bp`, `voters`, `payout` (to voters, own included), `own` (your own voting wallets' part of it), `kept` |
+| `periods` | the blocks between payouts, newest first; the first is the `open` one since the last payout. `from_height`, `to_height`, `start` (first block), `end` (payout time), `status` (`open`/`pending`/`done`), `mode` (`live`/`shadow`), `payout_id`, `blocks`, `expected` (voter share of those blocks), `own` (what of it your own voting wallets earned), `paid` (to voters in that payout, carried-over balances included, plus `own` once the payout is done), `voters` (voter accounts paid) |
 | `paid` | live payouts, all time: `count` done, `total` paid, `fees`, `failed` payments (returned to the balances), `pending` payouts |
-| `payouts` | the last 5: `id`, `at`, `height`, `mode`, `status`, `reason`, `voters`, `total` (voters and keep), `to_voters`, `fees` |
+| `payouts` | the last 5: `id`, `at`, `height`, `mode`, `status`, `reason`, `voters`, `total` (voters and keep), `to_voters` (own included), `own` (your own voting wallets' part of the blocks that payout covers), `fees` |
 
 ### Changing the share
 

@@ -37,6 +37,9 @@ pub struct BlockSplit {
     pub keep: Vec<(String, u64)>,
     pub total_weight: u64,
     pub to_voters: u64,
+    /// Part of to_voters earned by the operator's own voting wallets (the validator wallet or a
+    /// keep address that votes): it is credited to the keep, but it is the voters' share.
+    pub own: u64,
 }
 
 /// `holder` is the wallet that holds undistributed rewards (the payout wallet) together with
@@ -102,7 +105,8 @@ pub fn split(cfg: &Config, validator_address: &str, reward: u64, fee: u64, voter
     let main_keep = all.checked_sub(to_voters + kept).expect("block split exceeds the block total");
     keep.insert(0, (cfg.keep[0].address.clone(), main_keep as u64));
 
-    BlockSplit { voters: outs, keep, total_weight: total.min(u64::MAX as u128) as u64, to_voters: to_voters as u64 }
+    let own = outs.iter().filter(|o| keep.iter().any(|k| k.0 == o.address)).map(|o| o.amount).sum();
+    BlockSplit { voters: outs, keep, total_weight: total.min(u64::MAX as u128) as u64, to_voters: to_voters as u64, own }
 }
 
 #[cfg(test)]
@@ -145,6 +149,22 @@ mod tests {
         assert_eq!(amt(&s, B), 75_000_000);
         assert_eq!(s.keep[0].1, ARKTOSHI + 12345); // fees not shared -> main_keep
         assert_eq!(sum(&s), 2 * ARKTOSHI + 12345);
+    }
+
+    #[test]
+    fn own_voting_wallets_are_part_of_the_voters_share() {
+        // the keep address votes (and the validator wallet is the keep): what it earns as a voter
+        // is in to_voters and reported as own; an outside voter's part is not
+        let c = cfg("include_self=true", &format!("keep_address=\"{K}\""));
+        let s = split(&c, D, 2 * ARKTOSHI, 0, &[v(A, 300), v(K, 100)], None);
+        assert_eq!(s.to_voters, ARKTOSHI);
+        assert_eq!(s.own, 25_000_000);
+        let c = cfg("include_self=true", &main_keep_only());
+        let s = split(&c, D, 2 * ARKTOSHI, 0, &[v(A, 300), v(D, 100)], None);
+        assert_eq!((s.to_voters, s.own), (ARKTOSHI, 25_000_000));
+        // an outside voter only: nothing is own
+        let s = split(&c, D, 2 * ARKTOSHI, 0, &[v(A, 300)], None);
+        assert_eq!(s.own, 0);
     }
 
     #[test]
