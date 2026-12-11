@@ -157,7 +157,7 @@ enum ShareCmd {
     Set {
         /// New voter share in percent, e.g. 60 or 85.5
         percent: String,
-        /// First block split with the new share (default: the next block to be processed)
+        /// First block processed with the new share (default: the next one)
         #[arg(long)]
         from_height: Option<u64>,
     },
@@ -352,7 +352,7 @@ fn cmd_share(cfg: &Config, action: Option<&ShareCmd>) -> Result<()> {
             cfg.with_voter_bps(bps)?;
             let h = from_height.unwrap_or(last + 1);
             if h <= last {
-                bail!("blocks up to {last} are already split; choose a height above {last}");
+                bail!("blocks up to {last} are already processed; choose a height above {last}");
             }
             conn.execute("INSERT OR REPLACE INTO share_changes(height,voter_bps,created_at) VALUES(?1,?2,?3)", params![h as i64, bps as i64, db::now()])?;
             println!("share {} / keep {} from block {h} on. The running service applies it without a restart.", fmt_pct(bps), fmt_pct(BPS - bps));
@@ -379,7 +379,7 @@ fn cmd_status(cfg: &Config) -> Result<()> {
         Some(t) => println!("processed    {last} (tip {t}, {} behind; {} kept back for confirmations)", t.saturating_sub(last), cfg.confirmations),
         None => println!("processed    {last} (node unreachable)"),
     }
-    println!("since        height {start}: {own} forged blocks split");
+    println!("since        height {start}: {own} forged blocks processed");
     let sched = db::share_changes(&conn)?;
     let bps = sched.iter().rev().find(|(h, _)| *h <= last + 1).map(|x| x.1).unwrap_or(cfg.voter_bps);
     println!("share / keep {} / {}", fmt_pct(bps), fmt_pct(BPS - bps));
