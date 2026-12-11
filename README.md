@@ -196,12 +196,40 @@ options (`install.sh --help` does the same for the installer).
 
 ```bash
 ark-tbw status              # sync height, share, next payout, unpaid totals
+ark-tbw status --json       # the same and more as JSON, for monitoring (see below)
 ark-tbw voters              # weight, unpaid and paid per voter (--all: incl. former voters)
 ark-tbw blocks              # your last proposed blocks and how each was split
 ark-tbw payouts             # payout history;  ark-tbw payouts 12  for one payout in detail
 ark-tbw pay-now             # pay out now instead of waiting for the next trigger
 ark-tbw payees              # recipients that cannot be paid through the multipayment
 ```
+
+### Status as JSON
+
+`ark-tbw status --json` prints the facts of `status` plus your last blocks, payout periods and
+payouts, for monitoring tools. It reads only the database (no network calls). Amounts are strings
+in the chain's base unit (wei: 18 decimals, as `decimals` says); they can be negative only for
+the keep's unpaid balance (fee debt). Times are unix milliseconds. Fields may be added, never
+renamed or removed.
+
+| field | |
+|---|---|
+| `version`, `chain`, `symbol`, `decimals` | ark-tbw version, `"mainsail"`, `"TARK"`/`"ARK"`, `18` |
+| `validator` | `name`, `address`, `network` (`"testnet"`/`"mainnet"`), `chain_id` |
+| `live`, `running` | payouts enabled (`false` = shadow mode); the service holds the database |
+| `indexed` | `height` and `at` of the last processed block |
+| `terms` | `share_bp`, `keep_bp` (basis points), `keep_address` (`null`: stays in the validator wallet), `share_fees`, `every_blocks` (`null` if unset), `at` (UTC `"HH:MM"` list), `min_amount` |
+| `pending_terms` | share changes not yet in effect: `share_bp`, `from_height` |
+| `next_payout` | `own_blocks` since the last payout, `blocks_left` (`null` without `every_blocks`), `at` (next `payout.at` time; due once past) |
+| `last_payout` | `height`, `at` |
+| `last_check` | hourly voter check: `at`, `changes` (wallets repaired); `null` before the first |
+| `settling`, `in_flight` | payouts still confirming; their unconfirmed transactions |
+| `voters`, `blocked` | wallets voting now; recipients that cannot be paid (`ark-tbw payees`) |
+| `unpaid` | `voters`, `keep` |
+| `blocks` | `count` of own blocks split since `since_height`, and the last 5 as `recent`: `height`, `at`, `reward`, `fee`, `share_bp`, `voters`, `payout` (to voters), `kept` |
+| `periods` | the blocks between payouts, newest first; the first is the `open` one since the last payout. `from_height`, `to_height`, `start` (first block), `end` (payout time), `status` (`open`/`pending`/`done`), `mode` (`live`/`shadow`), `payout_id`, `blocks`, `expected` (voter share of those blocks), `paid` (to voters in that payout, carried-over balances included), `voters` (paid) |
+| `paid` | live payouts, all time: `count` done, `total` paid, `fees`, `failed` payments (returned to the balances), `pending` payouts |
+| `payouts` | the last 5: `id`, `at`, `height`, `mode`, `status`, `reason`, `voters`, `total` (voters and keep), `to_voters`, `fees` |
 
 ### Changing the share
 
