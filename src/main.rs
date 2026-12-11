@@ -31,7 +31,7 @@ Getting started:
   ark-tbw start                      start it;  ark-tbw logs -f  to follow it
 
 Day to day:
-  ark-tbw status                     sync height, share, next payout, unpaid totals
+  ark-tbw status [--json]            sync height, share, next payout, unpaid totals
   ark-tbw voters [--all]             weight, unpaid and paid per voter
   ark-tbw blocks [-n 50]             your last blocks and how each was split
   ark-tbw payouts [ID]               payout history, or one payout in detail
@@ -71,7 +71,11 @@ enum Cmd {
     /// Check the config, the node and the secret without changing anything
     Check,
     /// Sync, payout and service state
-    Status,
+    Status {
+        /// Print it as JSON, for monitoring tools (amounts in base units, times in unix ms)
+        #[arg(long)]
+        json: bool,
+    },
     /// Voters with their weight, unpaid and paid rewards
     Voters {
         /// Include wallets that no longer vote
@@ -206,7 +210,8 @@ fn real_main(cli: Cli) -> Result<()> {
         Cmd::Init { from_height, import_core3 } => cmd_init(&cfg, *from_height, import_core3.as_deref()),
         Cmd::Run => cmd_run(&cli, cfg),
         Cmd::Check => cmd_check(&cfg),
-        Cmd::Status => cmd_status(&cfg),
+        Cmd::Status { json: false } => cmd_status(&cfg),
+        Cmd::Status { json: true } => cmd_status_json(&cfg),
         Cmd::Voters { all } => cmd_voters(&cfg, *all),
         Cmd::Payouts { id, limit } => cmd_payouts(&cfg, *id, *limit),
         Cmd::Blocks { limit } => cmd_blocks(&cfg, *limit),
@@ -411,6 +416,187 @@ fn cmd_status(cfg: &Config) -> Result<()> {
     Ok(())
 }
 
+/// Ledger units as a base-unit string: arktoshi (1e-8 ARK), as on chain.
+fn base_units(units: i64) -> String {
+    units.to_string()
+}
+
+/// ARK Core epoch (2017-03-21 13:00:00 UTC): block timestamps count seconds from it.
+const CORE_EPOCH: i64 = 1_490_101_200;
+
+/// A block timestamp as unix milliseconds.
+fn core_ms(ts: i64) -> i64 {
+    (ts + CORE_EPOCH) * 1000
+}
+
+/// `status --json`: the facts of `status` plus the last blocks, payout periods and payouts, for
+/// monitoring. Amounts are base-unit strings (arktoshi, 8 decimals), times unix milliseconds.
+/// Fields are only ever added. Reads the database only: no network calls.
+fn cmd_status_json(cfg: &Config) -> Result<()> {
+    let conn = open_db(cfg)?;
+    let out = status_json(cfg, &conn, db::is_locked(&cfg.data_dir))?;
+    println!("{}", serde_json::to_string_pretty(&out)?);
+    Ok(())
+}
+
+fn status_json(cfg: &Config, conn: &Connection, running: bool) -> Result<serde_json::Value> {
+    use serde_json::{json, Value};
+    let me = Me::load(conn)?;
+    let meta = |k: &str| db::get_u64(conn, k);
+    let last = meta("last_height")?.unwrap_or(0);
+    let start = meta("start_height")?.unwrap_or(0);
+    let lp = meta("last_payout_height")?.unwrap_or(0);
+    let lpt = meta("last_payout_time")?.unwrap_or(0) as i64;
+    let count = |sql: &str| -> Result<i64> { Ok(conn.query_row(sql, [], |r| r.get(0))?) };
+    let sum = |sql: &str| -> Result<i64> { Ok(conn.query_row(sql, [], |r| r.get(0))?) };
+
+    let sched = db::share_changes(conn)?;
+    let bps = sched.iter().rev().find(|(h, _)| *h <= last + 1).map(|x| x.1).unwrap_or(cfg.voter_bps);
+    let pending_terms: Vec<Value> = sched.iter().filter(|(h, _)| *h > last + 1).map(|(h, b)| json!({ "share_bp": b, "from_height": h })).collect();
+    let keep_address = cfg.keep.first().map(|k| k.address.clone()).filter(|a| !a.is_empty() && !a.eq_ignore_ascii_case(&me.address));
+    let at: Vec<String> = cfg.at.iter().map(|(h, m)| format!("{h:02}:{m:02}")).collect();
+    let terms = json!({
+        "share_bp": bps,
+        "keep_bp": BPS - bps,
+        "keep_address": keep_address,
+        "share_fees": cfg.share_fees,
+        "every_blocks": (cfg.every_blocks > 0).then_some(cfg.every_blocks),
+        "at": at,
+        "min_amount": base_units(cfg.min_amount as i64),
+    });
+
+    let own_since: i64 = conn.query_row("SELECT COUNT(*) FROM blocks WHERE height > ?1", params![lp as i64], |r| r.get(0))?;
+    let next_payout = json!({
+        "own_blocks": own_since,
+        "blocks_left": (cfg.every_blocks > 0).then(|| (cfg.every_blocks as i64 - own_since).max(0)),
+        "at": next_time(cfg, lpt).map(|t| t * 1000),
+    });
+    let last_check = db::get(conn, "last_check")?.map(|c| {
+        let mut it = c.split(' ');
+        json!({ "at": it.next().and_then(|x| x.parse::<i64>().ok()).unwrap_or(0) * 1000, "changes": it.next().and_then(|x| x.parse::<i64>().ok()).unwrap_or(0) })
+    });
+    let (vu, ku): (i64, i64) = conn.query_row(
+        "SELECT COALESCE(SUM(CASE WHEN kind='voter' THEN unpaid END),0), COALESCE(SUM(CASE WHEN kind='keep' THEN unpaid END),0) FROM accounts",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+
+    // The validator's own blocks and how each was split.
+    let mut st = conn.prepare("SELECT height, ts, reward, fee, voter_bps, voters, to_voters, to_keep FROM blocks ORDER BY height DESC LIMIT 5")?;
+    let recent: Vec<Value> = st
+        .query_map([], |r| {
+            Ok(json!({
+                "height": r.get::<_, i64>(0)?, "at": core_ms(r.get(1)?), "reward": base_units(r.get(2)?), "fee": base_units(r.get(3)?),
+                "share_bp": r.get::<_, i64>(4)?, "voters": r.get::<_, i64>(5)?, "payout": base_units(r.get(6)?), "kept": base_units(r.get(7)?),
+            }))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let blocks = json!({
+        "count": count("SELECT COUNT(*) FROM blocks")?,
+        "since_height": start,
+        "recent": recent,
+    });
+
+    // Payout periods: the blocks after one payout's height up to the next. The open one first.
+    let period = |from: u64, to: u64| -> Result<(i64, i64, Option<i64>)> {
+        let (n, sum, first): (i64, i64, Option<i64>) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(to_voters),0), MIN(ts) FROM blocks WHERE height > ?1 AND height <= ?2",
+            params![from as i64, to as i64],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        Ok((n, sum, first.map(core_ms)))
+    };
+    let mut periods = Vec::new();
+    let (n, expected, first) = period(lp, last)?;
+    periods.push(json!({
+        "from_height": lp + 1, "to_height": last, "start": first, "end": Value::Null, "status": "open", "mode": Value::Null, "payout_id": Value::Null,
+        "blocks": n, "expected": base_units(expected), "paid": "0", "voters": 0,
+    }));
+    let mut st = conn.prepare(
+        "SELECT p.id, p.created_at, p.height, p.mode, p.status,
+                (SELECT MAX(q.height) FROM payouts q WHERE q.id < p.id),
+                COALESCE((SELECT SUM(i.amount) FROM payout_items i JOIN accounts a ON a.address=i.account WHERE i.payout_id=p.id AND a.kind='voter' AND i.status IN ('paid','shadow')),0),
+                (SELECT COUNT(*) FROM payout_items i JOIN accounts a ON a.address=i.account WHERE i.payout_id=p.id AND a.kind='voter')
+         FROM payouts p ORDER BY p.id DESC LIMIT 6",
+    )?;
+    type Row = (i64, i64, i64, String, String, Option<i64>, i64, i64);
+    let rows: Vec<Row> = st
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (id, at, h, mode, status, prev, paid, voters) in rows {
+        let from = prev.map(|p| p as u64).unwrap_or(start).min(h as u64);
+        let (n, expected, first) = period(from, h as u64)?;
+        periods.push(json!({
+            "from_height": from + 1, "to_height": h, "start": first, "end": at * 1000, "status": status, "mode": mode, "payout_id": id,
+            "blocks": n, "expected": base_units(expected), "paid": base_units(paid), "voters": voters,
+        }));
+    }
+
+    // Live payouts, all time.
+    let paid = json!({
+        "count": count("SELECT COUNT(*) FROM payouts WHERE mode='live' AND status='done'")?,
+        "total": base_units(sum("SELECT COALESCE(SUM(i.amount),0) FROM payout_items i JOIN payouts p ON p.id=i.payout_id WHERE p.mode='live' AND i.status='paid'")?),
+        "fees": base_units(sum("SELECT COALESCE(SUM(fee),0) FROM slots WHERE status='confirmed'")?),
+        "failed": count("SELECT COUNT(*) FROM payout_items WHERE status='failed'")?,
+        "pending": count("SELECT COUNT(*) FROM payouts WHERE status='pending'")?,
+    });
+    let mut st = conn.prepare(
+        "SELECT p.id, p.created_at, p.height, p.mode, p.status, p.reason,
+                (SELECT COUNT(*) FROM payout_items i JOIN accounts a ON a.address=i.account WHERE i.payout_id=p.id AND a.kind='voter'),
+                COALESCE((SELECT SUM(i.amount) FROM payout_items i WHERE i.payout_id=p.id),0),
+                COALESCE((SELECT SUM(i.amount) FROM payout_items i JOIN accounts a ON a.address=i.account WHERE i.payout_id=p.id AND a.kind='voter'),0),
+                COALESCE((SELECT SUM(s.fee) FROM slots s WHERE s.payout_id=p.id),0)
+         FROM payouts p ORDER BY p.id DESC LIMIT 5",
+    )?;
+    let payouts: Vec<Value> = st
+        .query_map([], |r| {
+            Ok(json!({
+                "id": r.get::<_, i64>(0)?, "at": r.get::<_, i64>(1)? * 1000, "height": r.get::<_, i64>(2)?, "mode": r.get::<_, String>(3)?,
+                "status": r.get::<_, String>(4)?, "reason": r.get::<_, String>(5)?, "voters": r.get::<_, i64>(6)?,
+                "total": base_units(r.get(7)?), "to_voters": base_units(r.get(8)?), "fees": base_units(r.get(9)?),
+            }))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+
+    let network = match me.network {
+        23 => Some("mainnet"),
+        30 => Some("devnet"),
+        _ => None,
+    };
+    Ok(json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "validator": { "name": me.username, "address": me.address, "network": network, "pub_key_hash": me.network, "nethash": db::get(conn, "nethash")? },
+        "chain": "core",
+        "symbol": if me.network == 30 { "DARK" } else { "ARK" },
+        "decimals": 8,
+        "live": cfg.payout_enabled,
+        "running": running,
+        "indexed": { "height": last, "at": meta("last_ts")?.map(|t| core_ms(t as i64)) },
+        "terms": terms,
+        "pending_terms": pending_terms,
+        "next_payout": next_payout,
+        "last_payout": { "height": lp, "at": lpt * 1000 },
+        "last_check": last_check,
+        "settling": count("SELECT COUNT(*) FROM payouts WHERE status='pending'")?,
+        "in_flight": count("SELECT COUNT(*) FROM slots WHERE status='pending'")?,
+        "voters": count("SELECT COUNT(*) FROM wallets WHERE voting=1")?,
+        "unpaid": { "voters": base_units(vu), "keep": base_units(ku) },
+        "blocks": blocks,
+        "periods": periods,
+        "paid": paid,
+        "payouts": payouts,
+    }))
+}
+
+/// The first payout.at time after the last payout (unix seconds); due once it has passed.
+fn next_time(cfg: &Config, last_payout: i64) -> Option<i64> {
+    let day = chrono::DateTime::from_timestamp(last_payout, 0)?.date_naive();
+    (0..3u64)
+        .flat_map(|d| cfg.at.iter().map(move |(h, m)| (day + chrono::Days::new(d)).and_hms_opt(*h, *m, 0).unwrap().and_utc().timestamp()))
+        .filter(|t| *t > last_payout)
+        .min()
+}
+
 fn cmd_voters(cfg: &Config, all: bool) -> Result<()> {
     let conn = open_db(cfg)?;
     let mut st = conn.prepare(
@@ -456,7 +642,7 @@ fn cmd_blocks(cfg: &Config, limit: usize) -> Result<()> {
     println!("{:>10}  {:<20} {:>12} {:>7} {:>6} {:>14} {:>14}", "height", "time (UTC)", "reward", "share", "voters", "shared", "kept");
     for r in rows {
         let (h, ts, total, bps, n, v, res) = r?;
-        let t = chrono::DateTime::from_timestamp(ts + 1_490_101_200, 0).map(|d| d.format("%Y-%m-%d %H:%M:%S").to_string()).unwrap_or_default();
+        let t = chrono::DateTime::from_timestamp(ts + CORE_EPOCH, 0).map(|d| d.format("%Y-%m-%d %H:%M:%S").to_string()).unwrap_or_default();
         println!("{h:>10}  {t:<20} {:>12} {:>7} {n:>6} {:>14} {:>14}", fmt_ark(total as i128), fmt_pct(bps as u64), fmt_ark(v as i128), fmt_ark(res as i128));
     }
     Ok(())
@@ -700,5 +886,76 @@ mod tests {
         assert!(!time_due(&c, ts(12, 0), ts(23, 59)));
         // down for two days: one payout, not one per missed slot
         assert!(time_due(&c, ts(12, 0) - 2 * 86400, ts(13, 0)));
+    }
+
+    #[test]
+    fn status_json_shape() {
+        let k = "AKdr5d9AMEnsKYxpDcoHdyyjSCKVx3r9Nj";
+        let t = format!("[network]\napi=\"http://x/api\"\n[validator]\nname=\"geops\"\n[share]\npercent=60\nkeep_address=\"{k}\"\n[payout]\nevery_blocks=10\nat=[\"12:00\"]\nenabled=false\n");
+        let c = Config::parse(&t, std::path::Path::new("/tmp/c.toml")).unwrap();
+        let path = std::env::temp_dir().join(format!("ark-tbw-status-json-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let conn = db::open(&path).unwrap();
+        let v = "AU1TGCYoWzBnGMyMK9GTS8BG6EFbgc5xxC";
+        for (key, val) in [
+            ("username", "geops"), ("validator_address", "AXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"), ("validator_public_key", "02ab"), ("network", "23"),
+            ("nethash", "6e84"), ("start_height", "100"), ("last_height", "300"), ("last_ts", "100"),
+            ("last_payout_height", "200"), ("last_payout_time", "1764990000"), ("last_check", "1764999000 2"),
+        ] {
+            db::set(&conn, key, val).unwrap();
+        }
+        conn.execute_batch(&format!(
+            "INSERT INTO blocks VALUES(150,'a',50,200000000,100,6000,3,100,120000060,80000040);
+             INSERT INTO blocks VALUES(250,'b',90,200000000,0,6000,3,100,120000000,80000000);
+             INSERT INTO accounts VALUES('{v}','voter',120000000,120000060);
+             INSERT INTO accounts VALUES('{k}','keep',-5,80000040);
+             INSERT INTO wallets VALUES('{v}',NULL,1000,0,1,0,100);
+             INSERT INTO payouts VALUES(1,1764990000,200,'live','done','every 10 blocks');
+             INSERT INTO payout_items VALUES(1,'{v}','{v}',120000060,7,'paid');
+             INSERT INTO payout_items VALUES(1,'{k}','{k}',80000040,7,'paid');
+             INSERT INTO slots(nonce,payout_id,fee,status) VALUES(7,1,10000000,'confirmed');
+             INSERT INTO share_changes VALUES(400,5500,0);"
+        ))
+        .unwrap();
+        let j = status_json(&c, &conn, false).unwrap();
+        drop(conn);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(j["validator"]["name"], "geops");
+        assert_eq!(j["validator"]["network"], "mainnet");
+        assert_eq!(j["symbol"], "ARK");
+        assert_eq!(j["decimals"], 8);
+        assert_eq!(j["live"], false);
+        assert_eq!(j["indexed"]["height"], 300);
+        assert_eq!(j["indexed"]["at"], (100 + CORE_EPOCH) * 1000);
+        assert_eq!(j["terms"]["share_bp"], 6000);
+        assert_eq!(j["terms"]["keep_bp"], 4000);
+        assert_eq!(j["terms"]["keep_address"], k);
+        assert_eq!(j["terms"]["at"][0], "12:00");
+        assert_eq!(j["pending_terms"][0]["share_bp"], 5500);
+        assert_eq!(j["next_payout"]["own_blocks"], 1);
+        assert_eq!(j["next_payout"]["blocks_left"], 9);
+        assert_eq!(j["last_check"]["at"], 1764999000000i64);
+        assert_eq!(j["last_check"]["changes"], 2);
+        assert_eq!(j["unpaid"]["voters"], "120000000");
+        assert_eq!(j["unpaid"]["keep"], "-5");
+        assert_eq!(j["blocks"]["count"], 2);
+        assert_eq!(j["blocks"]["recent"][0]["height"], 250);
+        assert_eq!(j["blocks"]["recent"][0]["at"], (90 + CORE_EPOCH) * 1000);
+        assert_eq!(j["blocks"]["recent"][1]["payout"], "120000060");
+        assert_eq!(j["periods"][0]["status"], "open");
+        assert_eq!(j["periods"][0]["blocks"], 1);
+        assert_eq!(j["periods"][1]["payout_id"], 1);
+        assert_eq!(j["periods"][1]["from_height"], 101);
+        assert_eq!(j["periods"][1]["start"], (50 + CORE_EPOCH) * 1000);
+        assert_eq!(j["periods"][1]["expected"], "120000060");
+        assert_eq!(j["periods"][1]["paid"], "120000060");
+        assert_eq!(j["periods"][1]["voters"], 1);
+        assert_eq!(j["paid"]["count"], 1);
+        assert_eq!(j["paid"]["total"], "200000100");
+        assert_eq!(j["paid"]["fees"], "10000000");
+        assert_eq!(j["payouts"][0]["voters"], 1);
+        assert_eq!(j["payouts"][0]["at"], 1764990000000i64);
+        assert_eq!(j["settling"], 0);
+        assert_eq!(j["in_flight"], 0);
     }
 }
