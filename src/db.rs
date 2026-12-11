@@ -37,7 +37,7 @@ CREATE TABLE IF NOT EXISTS accounts (
   paid INTEGER NOT NULL DEFAULT 0
 );
 
--- the validator's own forged blocks and how each was split
+-- the validator's forged blocks and how each was split
 CREATE TABLE IF NOT EXISTS blocks (
   height INTEGER PRIMARY KEY,
   id TEXT NOT NULL,

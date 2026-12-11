@@ -379,12 +379,12 @@ fn cmd_status(cfg: &Config) -> Result<()> {
         Some(t) => println!("processed    {last} (tip {t}, {} behind; {} kept back for confirmations)", t.saturating_sub(last), cfg.confirmations),
         None => println!("processed    {last} (node unreachable)"),
     }
-    println!("since        height {start}: {own} own blocks split");
+    println!("since        height {start}: {own} forged blocks split");
     let sched = db::share_changes(&conn)?;
     let bps = sched.iter().rev().find(|(h, _)| *h <= last + 1).map(|x| x.1).unwrap_or(cfg.voter_bps);
     println!("share / keep {} / {}", fmt_pct(bps), fmt_pct(BPS - bps));
     if cfg.every_blocks > 0 {
-        println!("next payout  after {} more own blocks ({own_since}/{})", (cfg.every_blocks as i64 - own_since).max(0), cfg.every_blocks);
+        println!("next payout  after {} more forged blocks ({own_since}/{})", (cfg.every_blocks as i64 - own_since).max(0), cfg.every_blocks);
     }
     if !cfg.at.is_empty() {
         println!("payout times {} UTC", cfg.at.iter().map(|(h, m)| format!("{h:02}:{m:02}")).collect::<Vec<_>>().join(", "));
@@ -481,7 +481,7 @@ fn status_json(cfg: &Config, conn: &Connection, running: bool) -> Result<serde_j
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
 
-    // The validator's own blocks and how each was split.
+    // The validator's forged blocks and how each was split.
     let mut st = conn.prepare("SELECT height, ts, reward, fee, voter_bps, voters, to_voters, to_keep FROM blocks ORDER BY height DESC LIMIT 5")?;
     let recent: Vec<Value> = st
         .query_map([], |r| {
@@ -815,7 +815,7 @@ fn cmd_run(cli: &Cli, mut cfg: Config) -> Result<()> {
                 };
                 let Some(r) = res else { break };
                 if behind > 200 {
-                    info!("caught up to {} ({} own blocks in this chunk, {} to go)", r.height, r.own_blocks, target.saturating_sub(r.height));
+                    info!("caught up to {} ({} forged blocks in this chunk, {} to go)", r.height, r.own_blocks, target.saturating_sub(r.height));
                 }
                 if r.payout_due {
                     do_payout(&cfg, &node, &me, signer.as_ref(), &mut api, &mut conn, r.height, "block count")?;

@@ -40,7 +40,7 @@ Measured on mainnet (api.ark.io, rate-limited to 170 requests/min):
   matched geops' real core3-tbw payout to within 0.00002 ARK per voter (float rounding in
   core3-tbw; ark-tbw is exact integer math and pays voters exactly 211.00000000 ARK)
 - a fresh install from 30 days (324,000 blocks) back: init 212 requests, 69 s; catching up
-  through 6,357 own blocks and 30 payouts took about 3 minutes more, after which all 388
+  through 6,357 forged blocks and 30 payouts took about 3 minutes more, after which all 388
   voters matched the node
 
 A voter that starts voting is brought in from its own history: current balance minus every
@@ -84,7 +84,7 @@ and vote with the node's. Any difference is logged and repaired from the wallet'
 | 20 | only the last transaction's records are stored for multipayments | every payment of every transaction is stored |
 | 21 | the fee formula over-estimates size and `quit()`s when the reserve cannot cover fees | exact minimum fee (ARK Wallet's verified formula); a short keep becomes fee debt paid off by later blocks; payouts are postponed if the wallet balance is short |
 | 22 | nonce read from the confirmed wallet only: payments while older transactions sit in the pool collide | payouts wait while the wallet has unconfirmed transactions |
-| 23 | when the interval is crossed while catching up, `block_count % interval` stages several payouts in a row | a block-count payout stops processing at the exact block, so each payout covers exactly `every_blocks` own blocks |
+| 23 | when the interval is crossed while catching up, `block_count % interval` stages several payouts in a row | a block-count payout stops processing at the exact block, so each payout covers exactly `every_blocks` forged blocks |
 | 24 | no way to cancel stuck transactions safely | `ark-tbw cancel-payout ID` sends a 1-arktoshi self-transfer on each pending nonce: whichever transaction takes a nonce wins, and payments whose nonce went to the cancel return to the ledger |
 
 ### Operations

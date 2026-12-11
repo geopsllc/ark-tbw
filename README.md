@@ -217,7 +217,7 @@ renamed or removed.
 | `settling`, `in_flight` | payouts still confirming; their unconfirmed transactions |
 | `voters` | wallets voting now |
 | `unpaid` | `voters`, `keep` |
-| `blocks` | `count` of own blocks split since `since_height`, and the last 5 as `recent`: `height`, `at`, `reward`, `fee`, `share_bp`, `voters`, `payout` (to voters), `kept` |
+| `blocks` | `count` of forged blocks split since `since_height`, and the last 5 as `recent`: `height`, `at`, `reward`, `fee`, `share_bp`, `voters`, `payout` (to voters), `kept` |
 | `periods` | the blocks between payouts, newest first; the first is the `open` one since the last payout. `from_height`, `to_height`, `start` (first block), `end` (payout time), `status` (`open`/`pending`/`done`), `mode` (`live`/`shadow`), `payout_id`, `blocks`, `expected` (voter share of those blocks), `paid` (to voters in that payout, carried-over balances included), `voters` (paid) |
 | `paid` | live payouts, all time: `count` done, `total` paid, `fees`, `failed` payments (returned to the balances), `pending` payouts |
 | `payouts` | the last 5: `id`, `at`, `height`, `mode`, `status`, `reason`, `voters`, `total` (voters and keep), `to_voters`, `fees` |
@@ -270,7 +270,7 @@ See [config.example.toml](config.example.toml); every option is documented there
 | `share.fees` | share transaction fees too (default: they go to the keep) |
 | `share.anti_dilution` | count unpaid rewards as weight (core3-tbw always did) |
 | `share.blacklist`, `share.whitelist`, `[share.custom]` | exclude, restrict, or set per-voter rates |
-| `payout.every_blocks`, `payout.at` | pay every N of your own blocks and/or at UTC times |
+| `payout.every_blocks`, `payout.at` | pay every N of your forged blocks and/or at UTC times |
 | `payout.min_amount` | smaller balances carry over |
 | `payout.enabled` | `false` = shadow mode |
 

@@ -278,7 +278,7 @@ impl Api {
         }
     }
 
-    /// The validator's own blocks in from..=to, ascending.
+    /// The validator's forged blocks in from..=to, ascending.
     pub fn forged_range(&mut self, validator: &str, from: u64, to: u64) -> Result<Vec<Block>> {
         let rows = self.all(&format!("/delegates/{validator}/blocks?height.from={from}&height.to={to}&orderBy=height:asc"), 10_000_000)?;
         let out: Vec<Block> = rows.iter().map(parse_block).collect::<Result<_>>()?;

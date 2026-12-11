@@ -1,5 +1,5 @@
 //! The chain follower, event driven. For a height range it reads only:
-//!   - the validator's own forged blocks (one request per 100 of them, ~2 per day of chain),
+//!   - the validator's forged blocks (one request per 100 of them, ~2 per day of chain),
 //!   - every transaction by timestamp (ARK mainnet carries a few hundred a day),
 //!   - blocks forged by voters that are validators themselves (their rewards are balance).
 //! Each block has its own timestamp and a transaction carries its block's, so ordering
@@ -192,7 +192,7 @@ impl<'a> Engine<'a> {
         }
     }
 
-    /// Process the next chunk up to `target`. Stops right after the own block that makes a
+    /// Process the next chunk up to `target`. Stops right after the forged block that makes a
     /// block-count payout due, so each payout covers an exact range of blocks.
     pub fn sync_chunk(&mut self, target: u64) -> Result<Option<ChunkResult>> {
         if self.last_height >= target {

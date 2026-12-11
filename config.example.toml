@@ -51,7 +51,7 @@ whitelist = []      # when not empty, only these voters are paid
 [payout]
 # false = shadow mode: everything is computed and recorded, nothing is sent
 enabled = true
-# Pay after this many of your own forged blocks (211 ~ one day)...
+# Pay after this many of your forged blocks (211 ~ one day)...
 every_blocks = 211
 # ...and/or at these UTC times
 at = []
