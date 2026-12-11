@@ -227,7 +227,7 @@ renamed or removed.
 | `voters`, `blocked` | wallets voting now; recipients that cannot be paid (`ark-tbw payees`) |
 | `unpaid` | `voters`, `keep` |
 | `blocks` | `count` of forged blocks processed since `since_height`, and the last 5 as `recent`: `height`, `at`, `reward`, `fee`, `share_bp`, `voters`, `payout` (to voters), `kept` |
-| `periods` | the blocks between payouts, newest first; the first is the `open` one since the last payout. `from_height`, `to_height`, `start` (first block), `end` (payout time), `status` (`open`/`pending`/`done`), `mode` (`live`/`shadow`), `payout_id`, `blocks`, `expected` (voter share of those blocks), `paid` (to voters in that payout, carried-over balances included), `voters` (paid) |
+| `periods` | the blocks between payouts, newest first; the first is the `open` one since the last payout. `from_height`, `to_height`, `start` (first block), `end` (payout time), `status` (`open`/`pending`/`done`), `mode` (`live`/`shadow`), `payout_id`, `blocks`, `expected` (voter share of those blocks), `owed` (what of it the voters earned; the rest went to the keep: the validator's own vote, a voting keep address, voters set to `keep`), `paid` (to voters in that payout, carried-over balances included), `voters` (paid) |
 | `paid` | live payouts, all time: `count` done, `total` paid, `fees`, `failed` payments (returned to the balances), `pending` payouts |
 | `payouts` | the last 5: `id`, `at`, `height`, `mode`, `status`, `reason`, `voters`, `total` (voters and keep), `to_voters`, `fees` |
 

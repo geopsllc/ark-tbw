@@ -504,18 +504,23 @@ fn status_json(cfg: &Config, conn: &Connection, running: bool) -> Result<serde_j
     });
 
     // Payout periods: the blocks after one payout's height up to the next. The open one first.
-    let period = |from: u64, to: u64| -> Result<(i64, i64, Option<i64>)> {
+    // expected = the voters' share of those blocks; owed = what of it the voter accounts
+    // earned (the rest went to the keep: the validator's own vote, a voting keep address,
+    // voters set to "keep").
+    let period = |from: u64, to: u64| -> Result<(i64, i64, i64, Option<i64>)> {
         Ok(conn.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(to_voters),0), MIN(ts) FROM blocks WHERE height > ?1 AND height <= ?2",
+            "SELECT COUNT(*), COALESCE(SUM(to_voters),0),
+                    (SELECT COALESCE(SUM(al.amount),0) FROM allocations al JOIN accounts a ON a.address=al.address AND a.kind='voter' WHERE al.height > ?1 AND al.height <= ?2),
+                    MIN(ts) FROM blocks WHERE height > ?1 AND height <= ?2",
             params![from as i64, to as i64],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?)
     };
     let mut periods = Vec::new();
-    let (n, expected, first) = period(lp, last)?;
+    let (n, expected, owed, first) = period(lp, last)?;
     periods.push(json!({
         "from_height": lp + 1, "to_height": last, "start": first, "end": Value::Null, "status": "open", "mode": Value::Null, "payout_id": Value::Null,
-        "blocks": n, "expected": base_units(expected), "paid": "0", "voters": 0,
+        "blocks": n, "expected": base_units(expected), "owed": base_units(owed), "paid": "0", "voters": 0,
     }));
     let mut st = conn.prepare(
         "SELECT p.id, p.created_at, p.height, p.mode, p.status,
@@ -530,10 +535,10 @@ fn status_json(cfg: &Config, conn: &Connection, running: bool) -> Result<serde_j
         .collect::<rusqlite::Result<_>>()?;
     for (id, at, h, mode, status, prev, paid, voters) in rows {
         let from = prev.map(|p| p as u64).unwrap_or(start).min(h as u64);
-        let (n, expected, first) = period(from, h as u64)?;
+        let (n, expected, owed, first) = period(from, h as u64)?;
         periods.push(json!({
             "from_height": from + 1, "to_height": h, "start": first, "end": at * 1000, "status": status, "mode": mode, "payout_id": id,
-            "blocks": n, "expected": base_units(expected), "paid": base_units(paid), "voters": voters,
+            "blocks": n, "expected": base_units(expected), "owed": base_units(owed), "paid": base_units(paid), "voters": voters,
         }));
     }
 
@@ -956,6 +961,9 @@ mod tests {
              INSERT INTO accounts VALUES('{v}','voter',480000000,480000060);
              INSERT INTO accounts VALUES('0x1111111111111111111111111111111111111111','keep',-5,320000040);
              INSERT INTO wallets VALUES('{v}',NULL,'1000',1,0,100);
+             INSERT INTO allocations VALUES(150,'{v}',75,360000045);
+             INSERT INTO allocations VALUES(150,'0x1111111111111111111111111111111111111111',0,440000055);
+             INSERT INTO allocations VALUES(250,'{v}',100,480000000);
              INSERT INTO payouts VALUES(1,1764990000,200,'live','done','every 10 blocks');
              INSERT INTO payout_items VALUES(1,'{v}','{v}',480000060,7,'paid');
              INSERT INTO payout_items VALUES(1,'0x1111111111111111111111111111111111111111','0x1111111111111111111111111111111111111111',320000040,7,'paid');
@@ -990,6 +998,9 @@ mod tests {
         assert_eq!(j["periods"][1]["payout_id"], 1);
         assert_eq!(j["periods"][1]["from_height"], 101);
         assert_eq!(j["periods"][1]["expected"], "4800000600000000000");
+        // A quarter of block 150's voter share went to the keep (the validator's own vote).
+        assert_eq!(j["periods"][1]["owed"], "3600000450000000000");
+        assert_eq!(j["periods"][0]["owed"], "4800000000000000000");
         assert_eq!(j["periods"][1]["paid"], "4800000600000000000");
         assert_eq!(j["periods"][1]["voters"], 1);
         assert_eq!(j["paid"]["count"], 1);
