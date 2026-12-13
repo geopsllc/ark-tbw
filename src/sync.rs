@@ -18,6 +18,22 @@ use anyhow::{anyhow, bail, Context, Result};
 use rusqlite::{params, Connection};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+/// The API reports a height it does not serve yet (or for a moment no longer): a node behind
+/// the API lags. Not a reorganisation (that returns a different block); waited out.
+#[derive(Debug)]
+pub struct Lagging(pub u64);
+impl std::fmt::Display for Lagging {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the API does not serve block {} (yet)", self.0)
+    }
+}
+impl std::error::Error for Lagging {}
+
+/// Read a block that the API's own tip says exists; a missing one means the API lags.
+fn block_at(api: &mut Api, height: u64) -> Result<Block> {
+    api.block(&height.to_string())?.ok_or_else(|| anyhow!(Lagging(height)))
+}
+
 /// Blocks per chunk: progress is committed after each chunk.
 pub const CHUNK: u64 = 20_000;
 
@@ -118,7 +134,7 @@ pub struct Events {
 }
 
 pub fn fetch_events(api: &mut Api, me: &Me, validators: &BTreeSet<String>, from: u64, from_ts: u64, to: u64) -> Result<Events> {
-    let end = api.block(&to.to_string())?.ok_or_else(|| anyhow!("block {to} not found"))?;
+    let end = block_at(api, to)?;
     let own = api.forged_range(&me.address, from, to)?;
     let txs = if end.ts > from_ts { api.txs_by_time(from_ts + 1, end.ts)? } else { Vec::new() };
     let mut forged = Vec::new();
@@ -199,7 +215,7 @@ impl<'a> Engine<'a> {
             return Ok(None);
         }
         // the block we stopped at must still be on the chain
-        let here = self.api.block(&self.last_height.to_string())?.ok_or_else(|| anyhow!("block {} not found", self.last_height))?;
+        let here = block_at(self.api, self.last_height)?;
         if !self.last_id.is_empty() && here.id != self.last_id {
             bail!(
                 "block {} changed since it was processed: the chain was reorganised deeper than network.confirmations ({}). Stopping; check your node.",
