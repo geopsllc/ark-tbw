@@ -802,6 +802,8 @@ fn cmd_run(cli: &Cli, mut cfg: Config) -> Result<()> {
         cfg.api
     );
     let mut last_reconcile: Option<Instant> = None;
+    // the API lagging behind its own tip: (first missing height, since, warned)
+    let mut lag: Option<(u64, Instant, bool)> = None;
     let mut last_node_refresh = Instant::now();
 
     'main: while !stop.load(Ordering::Relaxed) {
@@ -922,11 +924,27 @@ fn cmd_run(cli: &Cli, mut cfg: Config) -> Result<()> {
             }
             Ok(())
         })();
-        if let Err(e) = step {
-            if e.to_string().contains("reorganised") {
-                return Err(anyhow!(Fatal(format!("{e:#}"))));
+        match step {
+            Ok(()) => {
+                if let Some((h, since, true)) = lag.take() {
+                    info!("the API serves blocks again (block {h} was missing for {} s)", since.elapsed().as_secs());
+                }
             }
-            error!("{e:#}");
+            Err(e) if e.downcast_ref::<sync::Lagging>().is_some() => {
+                // a node behind the API is a few blocks behind: wait quietly, warn if it lasts
+                let h = e.downcast_ref::<sync::Lagging>().map(|l| l.0).unwrap_or(0);
+                let (_, since, warned) = lag.get_or_insert((h, Instant::now(), false));
+                if !*warned && since.elapsed() > Duration::from_secs(120) {
+                    warn!("{e} for {} s: a node behind {} lags; waiting", since.elapsed().as_secs(), cfg.api);
+                    *warned = true;
+                }
+            }
+            Err(e) => {
+                if e.to_string().contains("reorganised") {
+                    return Err(anyhow!(Fatal(format!("{e:#}"))));
+                }
+                error!("{e:#}");
+            }
         }
         for _ in 0..cfg.poll_seconds {
             if stop.load(Ordering::Relaxed) || hup.load(Ordering::Relaxed) {

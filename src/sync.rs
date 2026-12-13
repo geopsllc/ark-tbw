@@ -29,6 +29,22 @@ use anyhow::{anyhow, bail, Context, Result};
 use rusqlite::{params, Connection};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+/// The API reports a height it does not serve yet (or for a moment no longer): a node behind
+/// the API lags. Not a reorganisation (that returns a different block); waited out.
+#[derive(Debug)]
+pub struct Lagging(pub u64);
+impl std::fmt::Display for Lagging {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the API does not serve block {} (yet)", self.0)
+    }
+}
+impl std::error::Error for Lagging {}
+
+/// Read a block that the API's own tip says exists; a missing one means the API lags.
+fn block_at(api: &mut Api, height: u64) -> Result<Block> {
+    api.block(height)?.ok_or_else(|| anyhow!(Lagging(height)))
+}
+
 /// Blocks per chunk: progress is committed after each chunk.
 pub const CHUNK: u64 = 20_000;
 
@@ -153,7 +169,7 @@ pub struct Events {
 }
 
 pub fn fetch_events(api: &mut Api, me: &Me, validators: &BTreeSet<String>, from: u64, from_ts: u64, to: u64) -> Result<Events> {
-    let end = api.block(to)?.ok_or_else(|| anyhow!("block {to} not found"))?;
+    let end = block_at(api, to)?;
     let own = api.forged_range(&me.address, from, to)?;
     let txs = if end.ts > from_ts { api.txs_by_time(from_ts + 1, end.ts)? } else { Vec::new() };
     let mut forged = Vec::new();
@@ -240,7 +256,7 @@ impl<'a> Engine<'a> {
             return Ok(None);
         }
         // the block we stopped at must still be on the chain
-        let here = self.api.block(self.last_height)?.ok_or_else(|| anyhow!("block {} not found", self.last_height))?;
+        let here = block_at(self.api, self.last_height)?;
         if !self.last_id.is_empty() && here.id != self.last_id {
             bail!(
                 "block {} changed since it was processed: the chain was reorganised deeper than network.confirmations ({}). Stopping; check your node.",
@@ -260,7 +276,7 @@ impl<'a> Engine<'a> {
 
     /// Check the voters' balances after forged block `height` against the node's account history
     /// and use the node's where they differ. None when the block is outside the node's window.
-    fn verify(&mut self, height: u64) -> Result<Option<u64>> {
+    fn verify(&mut self, height: u64, ts: u64) -> Result<Option<u64>> {
         if self.tip_hint > height + HISTORY_SAFE {
             return Ok(None);
         }
@@ -269,17 +285,49 @@ impl<'a> Engine<'a> {
             return Ok(Some(0));
         }
         let Some(node) = self.api.balances_at(&addrs, height)? else { return Ok(None) };
+        let differ: Vec<(String, u128)> = addrs.into_iter().zip(node).filter(|(a, b)| self.wallets[a].balance != *b).collect();
+        if differ.is_empty() {
+            return Ok(Some(0));
+        }
+        let moved = self.moved_after(height, ts, differ.iter().map(|d| d.0.as_str()))?;
         let mut fixed = 0;
-        for (a, b) in addrs.iter().zip(node) {
-            let w = self.wallets.get_mut(a).expect("tracked");
-            if w.balance != b {
-                let diff = b as i128 - w.balance as i128;
-                warn!("voter {a} at block {height}: ours {}, node {} ({}{}); using the node's", ark(w.balance), ark(b), if diff > 0 { "+" } else { "-" }, ark(diff.unsigned_abs()));
-                w.balance = b;
-                fixed += 1;
+        for (a, b) in differ {
+            let w = self.wallets.get_mut(&a).expect("tracked");
+            let diff = b as i128 - w.balance as i128;
+            let d = format!("{}{}", if diff > 0 { "+" } else { "-" }, ark(diff.unsigned_abs()));
+            if moved.contains(&a) {
+                info!("voter {a} at block {height}: ours {}, node {} ({d}); kept ours: the wallet changed after that block, so the node's figure is not reliable", ark(w.balance), ark(b));
+                continue;
             }
+            warn!("voter {a} at block {height}: ours {}, node {} ({d}); using the node's", ark(w.balance), ark(b));
+            w.balance = b;
+            fixed += 1;
         }
         Ok(Some(fixed))
+    }
+
+    /// Wallets among `addrs` whose balance changed after block `height` (timestamp `ts`): any
+    /// transaction touching them since, or a block they proposed since. The node's account
+    /// history has been seen to return such a wallet's later balance for the earlier height
+    /// (a payout landing a few blocks above), so its figure is not used to correct ours.
+    fn moved_after<'b>(&mut self, height: u64, ts: u64, addrs: impl Iterator<Item = &'b str>) -> Result<HashSet<String>> {
+        let want: HashSet<String> = addrs.map(str::to_string).collect();
+        let mut out = HashSet::new();
+        let until = chrono::Utc::now().timestamp_millis().max(0) as u64 + 60_000;
+        for t in self.api.txs_by_time(ts + 1, until)? {
+            for a in chain::touched(&t) {
+                if want.contains(&a) {
+                    out.insert(a);
+                }
+            }
+        }
+        for a in &want {
+            let proposes = *a == self.me.address || self.wallets.get(a).is_some_and(|w| w.validator);
+            if proposes && !out.contains(a) && !self.api.forged_range(a, height + 1, height + 1_000_000)?.is_empty() {
+                out.insert(a.clone());
+            }
+        }
+        Ok(out)
     }
 
     fn apply(&mut self, ev: Events) -> Result<ChunkResult> {
@@ -380,7 +428,7 @@ impl<'a> Engine<'a> {
                 if let Some(w) = self.wallets.get_mut(&me) {
                     w.balance += block.reward + block.fee; // we vote for ourselves
                 }
-                if let Some(n) = self.verify(block.height)? {
+                if let Some(n) = self.verify(block.height, block.ts)? {
                     verified += 1;
                     corrected += n;
                 }
@@ -474,7 +522,7 @@ impl<'a> Engine<'a> {
         let mut voting: HashMap<String, bool> = self.wallets.iter().map(|(a, w)| (a.clone(), w.voting)).collect();
         let mut new_in_window: HashSet<String> = HashSet::new();
         if t1 > self.last_height {
-            let end = self.api.block(t1)?.ok_or_else(|| anyhow!("block {t1} not found"))?;
+            let end = block_at(self.api, t1)?;
             let txs = if end.ts > self.last_ts { self.api.txs_by_time(self.last_ts + 1, end.ts)? } else { Vec::new() };
             for t in &txs {
                 for (voter, on) in chain::vote_changes(t, &me) {
@@ -528,13 +576,30 @@ impl<'a> Engine<'a> {
             return Ok(if bad.is_empty() { None } else { Some(bad.len()) });
         };
         let mut count = bad.len();
+        // only for wallets that differ: which of them changed after our height (see moved_after)
+        let differ: Vec<&str> = addrs
+            .iter()
+            .zip(&exact)
+            .filter(|(a, b)| fixed.iter().find(|f| f.0 == **a).map(|f| f.1.balance).or_else(|| self.wallets.get(*a).map(|w| w.balance)) != Some(**b))
+            .map(|(a, _)| a.as_str())
+            .collect();
+        let moved = if differ.is_empty() { HashSet::new() } else { self.moved_after(self.last_height, self.last_ts, differ.into_iter())? };
         for (a, b) in addrs.iter().zip(exact) {
             if let Some(f) = fixed.iter_mut().find(|f| f.0 == *a) {
-                f.1.balance = b;
+                if !moved.contains(a) {
+                    f.1.balance = b;
+                }
                 continue;
             }
             let w = &self.wallets[a];
-            if w.balance != b {
+            if w.balance != b && moved.contains(a) {
+                info!(
+                    "wallet {a} at block {}: ours {}, node {}; kept ours: the wallet changed after that block, so the node's figure is not reliable",
+                    self.last_height,
+                    ark(w.balance),
+                    ark(b)
+                );
+            } else if w.balance != b {
                 warn!("wallet {a} at block {}: ours {}, node {}; using the node's", self.last_height, ark(w.balance), ark(b));
                 let mut w = w.clone();
                 w.balance = b;
