@@ -280,6 +280,42 @@ fn cmd_init(cfg: &Config, from: Option<u64>) -> Result<()> {
     Ok(())
 }
 
+/// Refuses a database made on another network, or on this network before a reset. A testnet
+/// reset keeps the chain id and nethash, so the network epoch is compared too; a database from
+/// before the epoch was recorded is checked by its last processed block, which must still be on
+/// the chain with the same hash (then the epoch is recorded).
+fn same_chain(cfg: &Config, conn: &Connection, api: &mut Api, node: &api::NodeInfo) -> Result<()> {
+    let me = Me::load(conn)?;
+    if node.chain_id != me.chain_id || db::get(conn, "nethash")?.as_deref() != Some(node.nethash.as_str()) {
+        bail!(Fatal(format!("{} is on a different network than this database (chain id {}, database {})", cfg.api, node.chain_id, me.chain_id)));
+    }
+    let reset = |why: String| {
+        anyhow!(Fatal(format!(
+            "the network was reset ({why}): this database belongs to the old chain. Stop the service, move {} aside and run  ark-tbw init",
+            cfg.db_path().display()
+        )))
+    };
+    if node.epoch.is_empty() {
+        return Ok(());
+    }
+    match db::get(conn, "epoch")? {
+        Some(e) if e == node.epoch => Ok(()),
+        Some(e) => Err(reset(format!("network epoch {}, database epoch {e}", node.epoch))),
+        None => {
+            let h = db::get_u64(conn, "last_height")?.unwrap_or(0);
+            let id = db::get(conn, "last_id")?.unwrap_or_default();
+            match api.block(h)? {
+                Some(b) if b.id == id => {
+                    db::set(conn, "epoch", &node.epoch)?;
+                    Ok(())
+                }
+                Some(_) => Err(reset(format!("block {h} has a different hash than the one processed"))),
+                None => Err(reset(format!("block {h}, the last one processed, is not on the chain"))),
+            }
+        }
+    }
+}
+
 fn cmd_check(cfg: &Config) -> Result<()> {
     let mut api = api_for(cfg);
     let node = api.node_info()?;
@@ -325,6 +361,11 @@ fn cmd_check(cfg: &Config) -> Result<()> {
     }
     if cfg.db_path().exists() {
         let c = db::open(&cfg.db_path())?;
+        if db::get_u64(&c, "last_height")?.is_some() {
+            if let Err(e) = same_chain(cfg, &c, &mut api, &node) {
+                println!("database    {e:#}");
+            }
+        }
         if let Some(h) = db::get_u64(&c, "last_height")? {
             println!("database    {} processed to {h} ({} behind)", cfg.db_path().display(), tip.saturating_sub(h));
         }
@@ -789,9 +830,7 @@ fn cmd_run(cli: &Cli, mut cfg: Config) -> Result<()> {
     cfg.bind_validator(&me.address);
     let mut api = api_for(&cfg);
     let mut node = api.node_info()?;
-    if node.chain_id != me.chain_id || db::get(&conn, "nethash")?.as_deref() != Some(node.nethash.as_str()) {
-        bail!(Fatal(format!("{} is on a different network than this database (chain id {}, database {})", cfg.api, node.chain_id, me.chain_id)));
-    }
+    same_chain(&cfg, &conn, &mut api, &node)?;
     let mut signer = if cfg.payout_enabled { Some(signer_for(&cfg, &me, &mut api)?) } else { None };
     info!(
         "ark-tbw {} started for {} ({}), {} mode, node {}",
@@ -826,6 +865,8 @@ fn cmd_run(cli: &Cli, mut cfg: Config) -> Result<()> {
         }
         if last_node_refresh.elapsed() > Duration::from_secs(3600) {
             if let Ok(n) = api.node_info() {
+                // a network reset while running stops the service instead of mixing two chains
+                same_chain(&cfg, &conn, &mut api, &n)?;
                 node = n;
             }
             last_node_refresh = Instant::now();

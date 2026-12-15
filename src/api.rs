@@ -126,6 +126,8 @@ pub struct Wallet {
 pub struct NodeInfo {
     pub chain_id: u64,
     pub nethash: String,
+    /// network epoch (constants.epoch): a testnet reset keeps chain id and nethash but changes this
+    pub epoch: String,
     pub min_gas_price: u128,
     pub max_gas_limit: u64,
 }
@@ -419,6 +421,7 @@ impl Api {
         Ok(NodeInfo {
             chain_id,
             nethash: s(d, "nethash"),
+            epoch: s(&d["constants"], "epoch"),
             min_gas_price: num(&g["minimumGasPrice"]).max(1),
             max_gas_limit: (num(&g["maximumGasLimit"]) as u64).max(21_000),
         })

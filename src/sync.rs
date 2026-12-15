@@ -738,6 +738,7 @@ pub fn initialize(cfg: &Config, api: &mut Api, conn: &mut Connection, start: Opt
         ("validator_public_key", pk.clone()),
         ("chain_id", node.chain_id.to_string()),
         ("nethash", node.nethash.clone()),
+        ("epoch", node.epoch.clone()),
         ("start_height", h0.to_string()),
         ("last_height", h0.to_string()),
         ("last_id", b0.id.clone()),

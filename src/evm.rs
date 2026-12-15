@@ -356,6 +356,26 @@ mod tests {
     }
 
     #[test]
+    fn signatures_are_low_s() {
+        // Mainsail rc.10 rejects high-S signatures: s must be <= n/2
+        const HALF_N: [u8; 32] = hex_literal_half_n();
+        let keys = KeyPair::from_passphrase(PASSPHRASE).unwrap();
+        for i in 0..200u32 {
+            let (rs, recid) = keys.sign_recoverable(&keccak(&i.to_be_bytes())).unwrap();
+            assert!(rs[32..] <= HALF_N[..], "high S at {i}");
+            assert!(recid < 2);
+        }
+    }
+
+    const fn hex_literal_half_n() -> [u8; 32] {
+        // (secp256k1 n) / 2 = 7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0
+        [
+            0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x5d, 0x57, 0x6e, 0x73, 0x57, 0xa4, 0x50, 0x1d, 0xdf,
+            0xe9, 0x2f, 0x46, 0x68, 0x1b, 0x20, 0xa0,
+        ]
+    }
+
+    #[test]
     fn legacy_second_signature_matches_sdk() {
         let keys = KeyPair::from_passphrase(PASSPHRASE).unwrap();
         let second = KeyPair::from_passphrase(SECOND).unwrap();
