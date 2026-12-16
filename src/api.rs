@@ -249,6 +249,9 @@ impl Api {
     pub fn get_opt(&mut self, path: &str) -> Result<Option<Value>> {
         let url = if path.starts_with("http") { path.to_string() } else { format!("{}{}", self.base, path) };
         let mut server_retries = [0.5f64, 1.5, 4.0].into_iter();
+        // 502/503/504 from the gateway: usually one bad backend behind the load balancer, and the
+        // next request reaches a good one, so retry quickly and more often
+        let mut gateway_retries = [0.2f64, 0.5, 1.0, 2.0, 4.0, 8.0].into_iter();
         let mut net_retries = [0.5f64, 2.0, 5.0, 10.0].into_iter();
         let mut limited = 0;
         loop {
@@ -265,6 +268,10 @@ impl Api {
                     }
                     std::thread::sleep(Duration::from_secs_f64(wait));
                 }
+                Err(ureq::Error::Status(code @ (502 | 503 | 504), r)) => match gateway_retries.next() {
+                    Some(w) => std::thread::sleep(Duration::from_secs_f64(w)),
+                    None => bail!("API {code} on {path}: {}", r.into_string().unwrap_or_default().chars().take(200).collect::<String>()),
+                },
                 Err(ureq::Error::Status(code, r)) if code >= 500 => match server_retries.next() {
                     Some(w) => std::thread::sleep(Duration::from_secs_f64(w)),
                     None => bail!("API {code} on {path}: {}", r.into_string().unwrap_or_default().chars().take(200).collect::<String>()),
@@ -316,6 +323,7 @@ impl Api {
 
     fn rpc_post(&mut self, body: &Value) -> Result<Value> {
         let mut retries = [0.5f64, 2.0, 5.0, 10.0].into_iter();
+        let mut gateway_retries = [0.2f64, 0.5, 1.0, 2.0, 4.0, 8.0].into_iter();
         let mut limited = 0;
         loop {
             self.rpc_pace.wait();
@@ -340,6 +348,10 @@ impl Api {
                     }
                     std::thread::sleep(Duration::from_secs_f64(wait));
                 }
+                Err(ureq::Error::Status(code @ (502 | 503 | 504), r)) => match gateway_retries.next() {
+                    Some(w) => std::thread::sleep(Duration::from_secs_f64(w)),
+                    None => bail!("JSON-RPC {code}: {}", r.into_string().unwrap_or_default().chars().take(300).collect::<String>()),
+                },
                 Err(ureq::Error::Status(code, r)) if code >= 500 => match retries.next() {
                     Some(w) => std::thread::sleep(Duration::from_secs_f64(w)),
                     None => bail!("JSON-RPC {code}: {}", r.into_string().unwrap_or_default().chars().take(200).collect::<String>()),
@@ -552,19 +564,30 @@ impl Api {
     /// repeat: a signed transaction can only be applied once.
     pub fn broadcast(&mut self, txs: &[(String, String)]) -> Result<BroadcastResult> {
         let url = format!("{}/transactions", self.tx_api);
-        self.rest_pace.wait();
-        self.requests += 1;
         let body = json!({ "transactions": txs.iter().map(|t| t.1.clone()).collect::<Vec<_>>() });
-        let resp: Value = match self.agent.post(&url).send_json(body) {
-            Ok(r) => r.into_json()?,
-            Err(ureq::Error::Status(code, r)) => {
-                let text = r.into_string().unwrap_or_default();
-                match serde_json::from_str::<Value>(&text) {
-                    Ok(v) if v.get("data").is_some() || v.get("errors").is_some() => v,
-                    _ => bail!("broadcast to {url} failed: HTTP {code} {}", text.chars().take(300).collect::<String>()),
+        // A gateway error or a dropped connection says nothing about whether the pool took the
+        // transactions, so post the very same signed transactions again: each can only be applied
+        // once, and an "already" rejection on a later try is handled like an accept by the caller.
+        let mut retries = [0.3f64, 1.0, 2.0, 4.0].into_iter();
+        let resp: Value = loop {
+            self.rest_pace.wait();
+            self.requests += 1;
+            let err = match self.agent.post(&url).send_json(body.clone()) {
+                Ok(r) => break r.into_json()?,
+                Err(ureq::Error::Status(code, r)) => {
+                    let text = r.into_string().unwrap_or_default();
+                    match serde_json::from_str::<Value>(&text) {
+                        Ok(v) if v.get("data").is_some() || v.get("errors").is_some() => break v,
+                        _ if matches!(code, 502..=504) => format!("HTTP {code} {}", text.chars().take(300).collect::<String>()),
+                        _ => bail!("broadcast to {url} failed: HTTP {code} {}", text.chars().take(300).collect::<String>()),
+                    }
                 }
+                Err(e) => e.to_string(),
+            };
+            match retries.next() {
+                Some(w) => std::thread::sleep(Duration::from_secs_f64(w)),
+                None => bail!("broadcast to {url} failed: {err}"),
             }
-            Err(e) => bail!("broadcast to {url} failed: {e}"),
         };
         let hash_of = |v: &Value| -> Option<String> {
             let i = match v {

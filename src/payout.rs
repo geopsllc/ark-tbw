@@ -557,11 +557,13 @@ pub fn broadcast_pending(cfg: &Config, api: &mut Api, conn: &mut Connection, sig
         for (nonce, st) in chunk {
             let id = &st.hash;
             let rejected = res.rejected.iter().find(|r| &r.0 == id);
-            let err = rejected.map(|r| format!("{} {}", r.1, r.2));
+            let already = |kind: &str, msg: &str| kind.contains("ALREADY") || kind.contains("DUPLICATE") || kind.contains("FORGED") || msg.to_lowercase().contains("already");
+            // an "already" rejection means an earlier (maybe unanswered) post of this transaction got through
+            let err = rejected.filter(|r| !already(&r.1, &r.2)).map(|r| format!("{} {}", r.1, r.2));
             conn.execute("UPDATE slots SET last_broadcast=?1, attempts=attempts+1, last_error=?2 WHERE nonce=?3", params![db::now(), err, nonce])?;
             match rejected {
                 None => info!("broadcast 0x{} (nonce {nonce})", &id[..16]),
-                Some((_, kind, msg)) if kind.contains("ALREADY") || msg.to_lowercase().contains("already") => {}
+                Some((_, kind, msg)) if already(kind, msg) => info!("broadcast 0x{} (nonce {nonce}): already in the pool or on chain", &id[..16]),
                 Some((_, kind, msg)) if price_rejection(kind, msg) => {
                     let mut t = st.tx.clone();
                     let mut price = t.gas_price * 2;
