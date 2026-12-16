@@ -298,6 +298,11 @@ fn variants_of(conn: &Connection, nonce: i64) -> Result<Vec<(String, String, i64
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// A rejection that means the node already has this exact transaction (in its pool or on chain).
+fn already_there(kind: &str, msg: &str) -> bool {
+    kind.contains("DUPLICATE") || kind.contains("FORGED") || msg.to_lowercase().contains("already")
+}
+
 fn broadcast_all(cfg: &Config, api: &mut Api, txs: &[Value]) -> Result<crate::api::BroadcastResult> {
     let res = api.broadcast(txs);
     for extra in &cfg.broadcast {
@@ -345,7 +350,7 @@ pub fn broadcast_pending(cfg: &Config, api: &mut Api, conn: &mut Connection, sig
         };
         for (nonce, id, json) in chunk {
             let rejected = res.rejected.iter().find(|r| &r.0 == id);
-            let err = rejected.map(|r| format!("{} {}", r.1, r.2));
+            let err = rejected.filter(|r| !already_there(&r.1, &r.2)).map(|r| format!("{} {}", r.1, r.2));
             conn.execute(
                 "UPDATE slots SET last_broadcast=?1, attempts=attempts+1, last_error=?2 WHERE nonce=?3",
                 params![db::now(), err, nonce],
@@ -372,6 +377,10 @@ pub fn broadcast_pending(cfg: &Config, api: &mut Api, conn: &mut Connection, sig
                     db::credit(&tx, cfg.main_keep(), "keep", prev_fee - new as i64, 0)?;
                     tx.commit()?;
                     warn!("fee too low for nonce {nonce}: re-signed the same payments with fee {} ARK", fmt_ark(new as i128));
+                }
+                // an earlier (maybe unanswered) post of this same transaction got through
+                Some((_, kind, msg)) if already_there(kind, msg) => {
+                    info!("broadcast {} (nonce {nonce}): already in the pool or on chain", &id[..16])
                 }
                 Some((_, kind, msg)) => warn!("node rejected {} (nonce {nonce}): {kind} {msg}", &id[..16]),
             }
