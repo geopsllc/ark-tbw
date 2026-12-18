@@ -59,9 +59,9 @@ whitelist = []      # when not empty, only these voters are paid
 [payout]
 # false = shadow mode: everything is computed and recorded, nothing is sent
 enabled = true
-# Pay after this many of your forged blocks. With 53 validators and ~10 s blocks you
-# propose about one block in 9 minutes: 160 is about a day...
-every_blocks = 160
+# Pay after this many of your forged blocks. With 53 validators and 8 s blocks you
+# propose about one block in 7 minutes: 204 is about a day...
+every_blocks = 204
 # ...and/or at these UTC times
 at = []
 # Unpaid balances below this (ARK) carry over to the next payout
