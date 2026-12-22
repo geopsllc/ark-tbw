@@ -214,7 +214,7 @@ reads 80/20, and shows that part separately as `own`.
 | `validator` | `name`, `address`, `network` (`"mainnet"`/`"devnet"`), `pub_key_hash` (23/30), `nethash` |
 | `live`, `running` | payouts enabled (`false` = shadow mode); the service holds the database |
 | `indexed` | `height` and `at` of the last processed block |
-| `terms` | `share_bp`, `keep_bp` (basis points), `keep_address` (`null`: stays in the validator wallet), `share_fees`, `every_blocks` (`null` if unset), `at` (UTC `"HH:MM"` list), `min_amount`, `sweep` (`payout.sweep` is on and applies) |
+| `terms` | `share_bp`, `keep_bp` (basis points), `keep_address` (`null`: stays in the validator wallet), `share_fees`, `every_blocks` (`null` if unset), `at` (UTC `"HH:MM"` list), `min_amount`, `sweep` (`payout.sweep` is on and applies), `sweep_now` (about what a payout would sweep, updated every 10 minutes by the running service; `null` when off, not known yet or while a payout is in flight), `sweep_now_at` (when it was worked out) |
 | `pending_terms` | share changes not yet in effect: `share_bp`, `from_height` |
 | `next_payout` | `own_blocks` since the last payout, `blocks_left` (`null` without `every_blocks`), `at` (next `payout.at` time; due once past) |
 | `last_payout` | `height`, `at` |
