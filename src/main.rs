@@ -278,6 +278,11 @@ fn cmd_init(cfg: &Config, from: Option<u64>, core3: Option<&std::path::Path>) ->
     Ok(())
 }
 
+/// The voter share in force at `height`: the latest change up to it, else the config's.
+fn share_at(sched: &[(u64, u64)], height: u64, config_bps: u64) -> u64 {
+    sched.iter().rev().find(|(h, _)| *h <= height).map_or(config_bps, |x| x.1)
+}
+
 fn cmd_check(cfg: &Config) -> Result<()> {
     let mut api = Api::new(&cfg.api, cfg.requests_per_minute);
     let node = api.node_info()?;
@@ -287,12 +292,26 @@ fn cmd_check(cfg: &Config) -> Result<()> {
     println!("node        {} at height {tip} (network {})", cfg.api, node.pub_key_hash);
     let d = api.validator(&cfg.validator)?.ok_or_else(|| anyhow!("validator {} not found", cfg.validator))?;
     println!("validator   {} {}", d.username.as_deref().unwrap_or("?"), d.address);
+    // the share in force: changes made with  ark-tbw share set  override share.percent
+    let (sched, next) = if cfg.db_path().exists() {
+        let c = db::open(&cfg.db_path())?;
+        (db::share_changes(&c)?, db::get_u64(&c, "last_height")?.unwrap_or(0) + 1)
+    } else {
+        (Vec::new(), 0)
+    };
+    let split = cfg.with_voter_bps(share_at(&sched, next, cfg.voter_bps))?;
     println!(
         "split       share {} to voters, keep {} to {}",
-        fmt_pct(cfg.voter_bps),
-        fmt_pct(cfg.keep[0].bps),
-        if cfg.keep[0].address.is_empty() { "the validator wallet" } else { cfg.keep[0].address.as_str() }
+        fmt_pct(split.voter_bps),
+        fmt_pct(split.keep[0].bps),
+        if split.keep[0].address.is_empty() { "the validator wallet" } else { split.keep[0].address.as_str() }
     );
+    if split.voter_bps != cfg.voter_bps {
+        println!("            (set with  ark-tbw share set; share.percent in the config, {}, is only the starting value)", fmt_pct(cfg.voter_bps));
+    }
+    for (h, bps) in sched.iter().filter(|(h, _)| *h > next) {
+        println!("            from height {h}: share {}, keep {}", fmt_pct(*bps), fmt_pct(BPS - bps));
+    }
     for b in &cfg.broadcast {
         let mut a = Api::new(b, 0);
         match a.tip() {
@@ -381,7 +400,7 @@ fn cmd_status(cfg: &Config) -> Result<()> {
     }
     println!("since        height {start}: {own} forged blocks processed");
     let sched = db::share_changes(&conn)?;
-    let bps = sched.iter().rev().find(|(h, _)| *h <= last + 1).map(|x| x.1).unwrap_or(cfg.voter_bps);
+    let bps = share_at(&sched, last + 1, cfg.voter_bps);
     println!("share / keep {} / {}", fmt_pct(bps), fmt_pct(BPS - bps));
     if cfg.every_blocks > 0 {
         println!("next payout  after {} more forged blocks ({own_since}/{})", (cfg.every_blocks as i64 - own_since).max(0), cfg.every_blocks);
@@ -460,7 +479,7 @@ fn status_json(cfg: &Config, conn: &Connection, running: bool) -> Result<serde_j
     let sum = |sql: &str| -> Result<i64> { Ok(conn.query_row(sql, [], |r| r.get(0))?) };
 
     let sched = db::share_changes(conn)?;
-    let bps = sched.iter().rev().find(|(h, _)| *h <= last + 1).map(|x| x.1).unwrap_or(cfg.voter_bps);
+    let bps = share_at(&sched, last + 1, cfg.voter_bps);
     let pending_terms: Vec<Value> = sched.iter().filter(|(h, _)| *h > last + 1).map(|(h, b)| json!({ "share_bp": b, "from_height": h })).collect();
     let keep_address = cfg.keep.first().map(|k| k.address.clone()).filter(|a| !a.is_empty() && !a.eq_ignore_ascii_case(&me.address));
     let at: Vec<String> = cfg.at.iter().map(|(h, m)| format!("{h:02}:{m:02}")).collect();
@@ -933,6 +952,15 @@ mod tests {
         assert!(!time_due(&c, ts(12, 0), ts(23, 59)));
         // down for two days: one payout, not one per missed slot
         assert!(time_due(&c, ts(12, 0) - 2 * 86400, ts(13, 0)));
+    }
+
+    #[test]
+    fn share_in_force_follows_the_schedule() {
+        let sched = [(100, 5000), (200, 6000)];
+        assert_eq!(share_at(&[], 150, 7500), 7500);
+        assert_eq!(share_at(&sched, 99, 7500), 7500);
+        assert_eq!(share_at(&sched, 100, 7500), 5000);
+        assert_eq!(share_at(&sched, 250, 7500), 6000);
     }
 
     #[test]
