@@ -61,6 +61,10 @@ memo = "myvalidator - true block weight"
 # Memo on the keep payment (default: memo)
 # keep_memo = "keep"
 multipayment = true
+# With a keep_address: every live payout also sends whatever the validator wallet holds beyond
+# what is still owed (all unpaid rewards, blocks not processed yet and one more block stay) to
+# keep_address. Any other coins in that wallet go too, stake included. Off by default.
+sweep = false
 # Refuse to sign any transaction with a fee above this (ARK)
 max_fee = 0.5
 # Holds  passphrase = "..."  (and second_passphrase = "..." if the wallet has one).

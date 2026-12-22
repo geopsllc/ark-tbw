@@ -214,7 +214,7 @@ reads 80/20, and shows that part separately as `own`.
 | `validator` | `name`, `address`, `network` (`"mainnet"`/`"devnet"`), `pub_key_hash` (23/30), `nethash` |
 | `live`, `running` | payouts enabled (`false` = shadow mode); the service holds the database |
 | `indexed` | `height` and `at` of the last processed block |
-| `terms` | `share_bp`, `keep_bp` (basis points), `keep_address` (`null`: stays in the validator wallet), `share_fees`, `every_blocks` (`null` if unset), `at` (UTC `"HH:MM"` list), `min_amount` |
+| `terms` | `share_bp`, `keep_bp` (basis points), `keep_address` (`null`: stays in the validator wallet), `share_fees`, `every_blocks` (`null` if unset), `at` (UTC `"HH:MM"` list), `min_amount`, `sweep` (`payout.sweep` is on and applies) |
 | `pending_terms` | share changes not yet in effect: `share_bp`, `from_height` |
 | `next_payout` | `own_blocks` since the last payout, `blocks_left` (`null` without `every_blocks`), `at` (next `payout.at` time; due once past) |
 | `last_payout` | `height`, `at` |
@@ -225,7 +225,7 @@ reads 80/20, and shows that part separately as `own`.
 | `blocks` | `count` of forged blocks processed since `since_height`, and the last 5 as `recent`: `height`, `at`, `reward`, `fee`, `share_bp`, `voters`, `payout` (to voters, own included), `own` (your own voting wallets' part of it), `kept` |
 | `periods` | the blocks between payouts, newest first; the first is the `open` one since the last payout. `from_height`, `to_height`, `start` (first block), `end` (payout time), `status` (`open`/`pending`/`done`), `mode` (`live`/`shadow`), `payout_id`, `blocks`, `expected` (voter share of those blocks), `own` (what of it your own voting wallets earned), `paid` (to voters in that payout, carried-over balances included, plus `own` once the payout is done), `voters` (voter accounts paid) |
 | `paid` | live payouts, all time: `count` done, `total` paid, `fees`, `failed` payments (returned to the balances), `pending` payouts |
-| `payouts` | the last 5: `id`, `at`, `height`, `mode`, `status`, `reason`, `voters`, `total` (voters and keep), `to_voters` (own included), `own` (your own voting wallets' part of the blocks that payout covers), `fees` |
+| `payouts` | the last 5: `id`, `at`, `height`, `mode`, `status`, `reason`, `voters`, `total` (voters and keep), `to_voters` (own included), `own` (your own voting wallets' part of the blocks that payout covers), `fees`, `sweep` (part of the keep payment that was swept, before fees; included in `total`) |
 
 ### Changing the share
 
@@ -277,7 +277,14 @@ See [config.example.toml](config.example.toml); every option is documented there
 | `share.blacklist`, `share.whitelist`, `[share.custom]` | exclude, restrict, or set per-voter rates |
 | `payout.every_blocks`, `payout.at` | pay every N of your forged blocks and/or at UTC times |
 | `payout.min_amount` | smaller balances carry over |
+| `payout.sweep` | `true` = every live payout also sends what the validator wallet holds beyond what is owed to `share.keep_address` (default `false`) |
 | `payout.enabled` | `false` = shadow mode |
+
+With `payout.sweep`, the extra is added to the keep payment of each live payout. All unpaid
+rewards stay in the wallet (small balances that carry over included), and so do the rewards of blocks not processed yet plus one more block. Everything else goes, so don't
+use it if you keep a stake or other coins in the validator wallet; it is refused together with
+`share.include_self`. Shadow payouts mark rewards as paid without sending them, so if any ran
+while there were rewards, those coins count as extra too. `ark-tbw check` shows the amount.
 
 Transaction fees are the network's minimum dynamic fee and are paid from the keep. If the keep is
 short, the fees are carried as keep debt and paid off by later blocks.

@@ -101,6 +101,9 @@ struct RawPayout {
     keep_memo: Option<String>,
     #[serde(default = "yes")]
     multipayment: bool,
+    /// every live payout also sends what the validator wallet holds beyond what is owed to the keep address
+    #[serde(default)]
+    sweep: bool,
     #[serde(default)]
     max_fee: Option<toml::Value>,
     #[serde(default)]
@@ -163,6 +166,7 @@ pub struct Config {
     pub min_amount: u64,
     pub memo: String,
     pub multipayment: bool,
+    pub sweep: bool,
     pub max_fee: u64,
     pub secret_file: PathBuf,
 
@@ -372,6 +376,12 @@ impl Config {
             Some(v) => parse_ark(v).context("payout.max_fee")?,
             None => ARKTOSHI / 2,
         };
+        if p.sweep && keep[0].address.is_empty() {
+            bail!("payout.sweep needs share.keep_address: that is where the extra goes");
+        }
+        if p.sweep && s.include_self {
+            bail!("payout.sweep cannot be used with share.include_self: it would send away the stake the validator wallet votes with");
+        }
         if max_fee == 0 {
             bail!("payout.max_fee must be above zero");
         }
@@ -406,6 +416,7 @@ impl Config {
             min_amount,
             memo: p.memo.trim().to_string(),
             multipayment: p.multipayment,
+            sweep: p.sweep,
             max_fee,
             secret_file,
             data_dir,
@@ -435,6 +446,11 @@ impl Config {
     /// Highest voter share a `share set` may use.
     pub fn max_voter_bps(&self) -> u64 {
         BPS
+    }
+
+    /// payout.sweep applies: it is on and the keep is paid to another wallet than `validator`.
+    pub fn sweeps(&self, validator: &str) -> bool {
+        self.sweep && !self.main_keep().is_empty() && self.payee(self.main_keep()) != validator
     }
 
     /// The keep goes to the validator wallet unless share.keep_address says otherwise.
@@ -574,6 +590,17 @@ memo = "pool"
         let c2 = c.with_voter_bps(9000).unwrap();
         assert_eq!(c2.keep[0].bps, 1000);
         assert!(c.with_voter_bps(10001).is_err());
+    }
+
+    #[test]
+    fn sweep_needs_a_keep_address() {
+        let on = |t: &str| t.replace("[payout]", "[payout]\nsweep = true");
+        let keep = BASE.replace("percent = 50", "percent = 50\nkeep_address = \"AKdr5d9AMEnsKYxpDcoHdyyjSCKVx3r9Nj\"");
+        assert!(!parse(&keep).unwrap().sweep); // off unless asked for
+        assert!(parse(&on(BASE)).is_err());
+        assert!(parse(&on(&keep)).unwrap().sweeps("another wallet"));
+        assert!(!parse(&on(&keep)).unwrap().sweeps("AKdr5d9AMEnsKYxpDcoHdyyjSCKVx3r9Nj"));
+        assert!(parse(&on(&keep).replace("percent = 50", "percent = 50\ninclude_self = true")).is_err());
     }
 
     #[test]

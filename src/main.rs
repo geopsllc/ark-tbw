@@ -306,11 +306,20 @@ fn cmd_check(cfg: &Config) -> Result<()> {
         fmt_pct(split.keep[0].bps),
         if split.keep[0].address.is_empty() { "the validator wallet" } else { split.keep[0].address.as_str() }
     );
-    if split.voter_bps != cfg.voter_bps {
-        println!("            (set with  ark-tbw share set; share.percent in the config, {}, is only the starting value)", fmt_pct(cfg.voter_bps));
-    }
     for (h, bps) in sched.iter().filter(|(h, _)| *h > next) {
         println!("            from height {h}: share {}, keep {}", fmt_pct(*bps), fmt_pct(BPS - bps));
+    }
+    if cfg.sweeps(&d.address) {
+        let to = cfg.payee(cfg.main_keep());
+        println!("sweep       on: every live payout also sends what the wallet holds beyond what is owed to {to}");
+        if cfg.db_path().exists() {
+            let c = db::open(&cfg.db_path())?;
+            if db::get_u64(&c, "last_height")?.is_some() {
+                let me = Me { username: String::new(), address: d.address.clone(), public_key: d.public_key.clone().unwrap_or_default(), network: node.pub_key_hash };
+                let extra = payout::sweepable(cfg, &me, &mut api, &c, d.balance)?;
+                println!("            {} {} right now", fmt_ark(extra as i128), "ARK");
+            }
+        }
     }
     for b in &cfg.broadcast {
         let mut a = Api::new(b, 0);
@@ -491,6 +500,7 @@ fn status_json(cfg: &Config, conn: &Connection, running: bool) -> Result<serde_j
         "every_blocks": (cfg.every_blocks > 0).then_some(cfg.every_blocks),
         "at": at,
         "min_amount": base_units(cfg.min_amount as i64),
+        "sweep": cfg.sweeps(&me.address),
     });
 
     let own_since: i64 = conn.query_row("SELECT COUNT(*) FROM blocks WHERE height > ?1", params![lp as i64], |r| r.get(0))?;
@@ -582,7 +592,8 @@ fn status_json(cfg: &Config, conn: &Connection, running: bool) -> Result<serde_j
                 COALESCE((SELECT SUM(i.amount) FROM payout_items i JOIN accounts a ON a.address=i.account WHERE i.payout_id=p.id AND a.kind='voter'),0),
                 COALESCE((SELECT SUM(s.fee) FROM slots s WHERE s.payout_id=p.id),0),
                 COALESCE((SELECT SUM(b.to_own) FROM blocks b WHERE b.height <= p.height
-                          AND b.height > COALESCE((SELECT MAX(q.height) FROM payouts q WHERE q.id < p.id), -1)),0)
+                          AND b.height > COALESCE((SELECT MAX(q.height) FROM payouts q WHERE q.id < p.id), -1)),0),
+                p.sweep
          FROM payouts p ORDER BY p.id DESC LIMIT 5",
     )?;
     let payouts: Vec<Value> = st
@@ -591,7 +602,7 @@ fn status_json(cfg: &Config, conn: &Connection, running: bool) -> Result<serde_j
                 "id": r.get::<_, i64>(0)?, "at": r.get::<_, i64>(1)? * 1000, "height": r.get::<_, i64>(2)?, "mode": r.get::<_, String>(3)?,
                 "status": r.get::<_, String>(4)?, "reason": r.get::<_, String>(5)?, "voters": r.get::<_, i64>(6)?,
                 "total": base_units(r.get(7)?), "to_voters": base_units(r.get::<_, i64>(8)? + r.get::<_, i64>(10)?), "own": base_units(r.get(10)?),
-                "fees": base_units(r.get(9)?),
+                "fees": base_units(r.get(9)?), "sweep": base_units(r.get(11)?),
             }))
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -992,7 +1003,7 @@ mod tests {
              INSERT INTO allocations VALUES(150,'{k}',0,40000000);
              INSERT INTO allocations VALUES(250,'{v}',3,120000000);
              INSERT INTO allocations VALUES(250,'{k}',0,40000000);
-             INSERT INTO payouts VALUES(1,1764990000,200,'live','done','every 10 blocks');
+             INSERT INTO payouts(id,created_at,height,mode,status,reason) VALUES(1,1764990000,200,'live','done','every 10 blocks');
              INSERT INTO payout_items VALUES(1,'{v}','{v}',120000000,7,'paid');
              INSERT INTO payout_items VALUES(1,'{k}','{k}',80000000,7,'paid');
              INSERT INTO slots(nonce,payout_id,fee,status) VALUES(7,1,10000000,'confirmed');
@@ -1011,6 +1022,8 @@ mod tests {
         assert_eq!(j["indexed"]["at"], (100 + CORE_EPOCH) * 1000);
         assert_eq!(j["terms"]["share_bp"], 8000);
         assert_eq!(j["terms"]["keep_bp"], 2000);
+        assert_eq!(j["terms"]["sweep"], false);
+        assert_eq!(j["payouts"][0]["sweep"], "0");
         assert_eq!(j["terms"]["keep_address"], k);
         assert_eq!(j["terms"]["at"][0], "12:00");
         assert_eq!(j["pending_terms"][0]["share_bp"], 5500);

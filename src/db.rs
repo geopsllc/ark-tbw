@@ -66,7 +66,8 @@ CREATE TABLE IF NOT EXISTS payouts (
   height INTEGER NOT NULL,      -- rewards earned up to and including this height
   mode TEXT NOT NULL,           -- live | shadow
   status TEXT NOT NULL,         -- pending | done
-  reason TEXT NOT NULL
+  reason TEXT NOT NULL,
+  sweep INTEGER NOT NULL DEFAULT 0  -- part of the keep payment that came from payout.sweep (before fees)
 );
 
 -- one row per account paid; slot = nonce of the transaction carrying it (NULL = no transaction needed)
@@ -124,6 +125,7 @@ pub fn open(path: &Path) -> Result<Connection> {
     c.pragma_update(None, "synchronous", "FULL")?;
     c.execute_batch(SCHEMA)?;
     add_to_own(&c)?;
+    add_sweep(&c)?;
     let v: Option<String> = c.query_row("SELECT value FROM meta WHERE key='schema'", [], |r| r.get(0)).optional()?;
     match v {
         None => {
@@ -150,6 +152,15 @@ fn add_to_own(c: &Connection) -> Result<()> {
          UPDATE blocks SET to_own = MAX(0, to_voters - (SELECT COALESCE(SUM(al.amount),0) FROM allocations al JOIN accounts a ON a.address=al.address AND a.kind='voter' WHERE al.height=blocks.height));
          COMMIT;",
     )?;
+    Ok(())
+}
+
+/// Databases from before payout.sweep: no payout swept anything.
+fn add_sweep(c: &Connection) -> Result<()> {
+    let has: bool = c.query_row("SELECT COUNT(*) FROM pragma_table_info('payouts') WHERE name='sweep'", [], |r| r.get::<_, i64>(0))? > 0;
+    if !has {
+        c.execute_batch("ALTER TABLE payouts ADD COLUMN sweep INTEGER NOT NULL DEFAULT 0")?;
+    }
     Ok(())
 }
 

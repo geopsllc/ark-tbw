@@ -162,6 +162,27 @@ fn ledger(conn: &Connection) -> Result<BTreeMap<String, i64>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// What a wallet holding `balance` has beyond everything the ledger still owes (a keep in fee
+/// debt counts as negative) and beyond `reserve`.
+fn surplus(balance: u64, accounts: &BTreeMap<String, i64>, reserve: u64) -> u64 {
+    let owed: i128 = accounts.values().map(|u| *u as i128).sum();
+    (balance as i128 - owed - reserve as i128).max(0) as u64
+}
+
+/// payout.sweep: how much the validator wallet (holding `balance`, read before this call) can
+/// send to the keep address on top of the keep. Kept back: all unpaid rewards, the blocks forged
+/// after the last processed one (the ledger does not know them yet), and one block more in case
+/// the API lists a new block later than it shows its reward in the balance.
+pub fn sweepable(cfg: &Config, me: &Me, api: &mut Api, conn: &Connection, balance: u64) -> Result<u64> {
+    if !cfg.sweeps(&me.address) {
+        return Ok(0);
+    }
+    let last = db::get_u64(conn, "last_height")?.unwrap_or(0);
+    let later: u64 = api.forged_since(&me.address, last + 1)?.iter().map(|b| b.reward + b.fee).sum();
+    let one: i64 = conn.query_row("SELECT reward + fee FROM blocks ORDER BY height DESC LIMIT 1", [], |r| r.get(0)).optional()?.unwrap_or(0);
+    Ok(surplus(balance, &ledger(conn)?, later + one as u64))
+}
+
 pub fn pending_payout(conn: &Connection) -> Result<Option<i64>> {
     Ok(conn.query_row("SELECT id FROM payouts WHERE status='pending' ORDER BY id LIMIT 1", [], |r| r.get(0)).optional()?)
 }
@@ -214,7 +235,15 @@ pub fn run_live(cfg: &Config, node: &NodeInfo, me: &Me, signer: &Signer, api: &m
     if pending_payout(conn)?.is_some() {
         return Ok(());
     }
-    let p = plan(cfg, node, me, signer.second.is_some(), &ledger(conn)?);
+    let wallet = api.wallet(&me.address)?.ok_or_else(|| anyhow!("payout wallet not found"))?;
+    // the extra counts as keep from here on: if its transaction fails or is cancelled, it goes
+    // back to the ledger as unpaid keep like any other payment
+    let sweep = sweepable(cfg, me, api, conn, wallet.balance)?;
+    let mut owed = ledger(conn)?;
+    if sweep > 0 {
+        *owed.entry(cfg.main_keep().to_string()).or_default() += sweep as i64;
+    }
+    let p = plan(cfg, node, me, signer.second.is_some(), &owed);
     if p.txs.is_empty() && p.items.is_empty() {
         info!("payout due at height {height} but nothing is owed");
         record_reset(conn, height)?;
@@ -225,7 +254,6 @@ pub fn run_live(cfg: &Config, node: &NodeInfo, me: &Me, signer: &Signer, api: &m
             bail!("transaction fee {} ARK is above payout.max_fee {} ARK", fmt_ark(t.fee as i128), fmt_ark(cfg.max_fee as i128));
         }
     }
-    let wallet = api.wallet(&me.address)?.ok_or_else(|| anyhow!("payout wallet not found"))?;
     let need = p.external_total() + p.total_fee;
     if wallet.balance < need {
         bail!("payout wallet holds {} ARK but this payout needs {} ARK; payout postponed", fmt_ark(wallet.balance as i128), fmt_ark(need as i128));
@@ -249,8 +277,11 @@ pub fn run_live(cfg: &Config, node: &NodeInfo, me: &Me, signer: &Signer, api: &m
     }
 
     let dbtx = conn.transaction()?;
-    dbtx.execute("INSERT INTO payouts(created_at,height,mode,status,reason) VALUES(?1,?2,'live','pending',?3)", params![db::now(), height as i64, reason])?;
+    dbtx.execute("INSERT INTO payouts(created_at,height,mode,status,reason,sweep) VALUES(?1,?2,'live','pending',?3,?4)", params![db::now(), height as i64, reason, sweep as i64])?;
     let id = dbtx.last_insert_rowid();
+    if sweep > 0 {
+        db::credit(&dbtx, cfg.main_keep(), "keep", sweep as i64, 0)?;
+    }
     for (n, t, fee) in &signed {
         dbtx.execute("INSERT INTO slots(nonce,payout_id,fee,status) VALUES(?1,?2,?3,'pending')", params![*n as i64, id, *fee as i64])?;
         dbtx.execute(
@@ -279,6 +310,9 @@ pub fn run_live(cfg: &Config, node: &NodeInfo, me: &Me, signer: &Signer, api: &m
         dbtx.execute("UPDATE payouts SET status='done' WHERE id=?1", params![id])?;
     }
     dbtx.commit()?;
+    if sweep > 0 {
+        info!("payout #{id}: sweeping {} ARK beyond what is owed to {}", fmt_ark(sweep as i128), cfg.payee(cfg.main_keep()));
+    }
     info!(
         "payout #{id} up to height {height}: {} payments in {} transaction(s), {} ARK, fees {} ARK",
         p.items.len(),
@@ -561,6 +595,39 @@ mod tests {
             "[network]\napi=\"http://x/api\"\n[validator]\nname=\"d\"\n[share]\npercent=50\nkeep_address=\"{main_keep}\"\n[payout]\nevery_blocks=1\nmemo=\"m\"\n{extra}"
         );
         Config::parse(&t, Path::new("/tmp/c.toml")).unwrap()
+    }
+
+    #[test]
+    fn surplus_is_what_nobody_is_owed() {
+        let mut l = BTreeMap::new();
+        l.insert(A.to_string(), 300i64);
+        l.insert(B.to_string(), 50i64); // below the minimum, still owed
+        l.insert(R.to_string(), 400i64);
+        assert_eq!(surplus(1_000, &l, 0), 250);
+        assert_eq!(surplus(1_000, &l, 200), 50);
+        assert_eq!(surplus(1_000, &l, 300), 0);
+        assert_eq!(surplus(700, &l, 0), 0); // a short wallet has nothing extra
+        // fee debt of the keep is covered by the wallet: voters keep theirs, the keep gets the rest
+        l.insert(R.to_string(), -100i64);
+        assert_eq!(surplus(1_000, &l, 0), 750);
+        assert_eq!(350 + (-100 + 750), 1_000);
+    }
+
+    #[test]
+    fn swept_amount_goes_out_with_the_keep() {
+        let c = cfg(R, "sweep = true");
+        assert!(c.sweeps(D));
+        let (a, keep, reserve, wallet) = (300_000_000i64, 100_000_000i64, 200_000_000u64, 1_000_000_000u64);
+        let mut l = BTreeMap::new();
+        l.insert(A.to_string(), a);
+        l.insert(R.to_string(), keep);
+        let extra = surplus(wallet, &l, reserve);
+        *l.get_mut(R).unwrap() += extra as i64;
+        let p = plan(&c, &node(), &me(), false, &l);
+        assert_eq!(p.items.iter().find(|i| i.account == A).unwrap().amount as i64, a);
+        // everything but the reserve leaves the wallet, fees included
+        assert_eq!(p.external_total() + p.total_fee, wallet - reserve);
+        assert_eq!(p.main_keep_charge, keep + extra as i64);
     }
 
     #[test]
