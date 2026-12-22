@@ -520,6 +520,11 @@ fn status_json(cfg: &Config, conn: &Connection, running: bool) -> Result<serde_j
     let pending_terms: Vec<Value> = sched.iter().filter(|(h, _)| *h > last + 1).map(|(h, b)| json!({ "share_bp": b, "from_height": h })).collect();
     let keep_address = cfg.keep.first().map(|k| k.address.clone()).filter(|a| !a.is_empty() && !a.eq_ignore_ascii_case(&me.address));
     let at: Vec<String> = cfg.at.iter().map(|(h, m)| format!("{h:02}:{m:02}")).collect();
+    // stored by the running service; not valid while a payout is in flight
+    let sweep_now = match db::get(conn, "sweep_now")? {
+        Some(v) if cfg.sweeps(&me.address) && payout::pending_payout(conn)?.is_none() => v.split_once(' ').and_then(|(t, u)| Some((t.parse::<i64>().ok()?, u.parse::<i64>().ok()?))),
+        _ => None,
+    };
     let terms = json!({
         "share_bp": bps,
         "keep_bp": BPS - bps,
@@ -529,6 +534,8 @@ fn status_json(cfg: &Config, conn: &Connection, running: bool) -> Result<serde_j
         "at": at,
         "min_amount": base_units(cfg.min_amount as i64),
         "sweep": cfg.sweeps(&me.address),
+        "sweep_now": sweep_now.map(|x| base_units(x.1)),
+        "sweep_now_at": sweep_now.map(|x| x.0 * 1000),
     });
 
     let own_since: i64 = conn.query_row("SELECT COUNT(*) FROM blocks WHERE height > ?1", params![lp as i64], |r| r.get(0))?;
@@ -855,6 +862,8 @@ fn cmd_run(cli: &Cli, mut cfg: Config) -> Result<()> {
     // the API lagging behind its own tip: (first missing height, since, warned)
     let mut lag: Option<(u64, Instant, bool)> = None;
     let mut last_node_refresh = Instant::now();
+    // the stored sweep amount: what it was worked out for, and when
+    let mut sweep_seen: Option<(String, Instant)> = None;
 
     'main: while !stop.load(Ordering::Relaxed) {
         if hup.swap(false, Ordering::Relaxed) {
@@ -974,6 +983,16 @@ fn cmd_run(cli: &Cli, mut cfg: Config) -> Result<()> {
                 }
                 last_reconcile = Some(Instant::now());
             }
+            // about what a payout would sweep, for  status --json : after payouts, else every 10
+            // minutes (forged blocks hardly change it). Only shown, so a failure waits for the next time.
+            if caught_up {
+                let key: String = conn.query_row("SELECT COALESCE(MAX(id),0) || ' ' || COALESCE(SUM(status='pending'),0) FROM payouts", [], |r| r.get(0))?;
+                let key = format!("{key} {}", cfg.sweeps(&me.address));
+                if !sweep_seen.as_ref().is_some_and(|(k, t)| *k == key && t.elapsed() < Duration::from_secs(600)) {
+                    let _ = payout::store_sweep_now(&cfg, &me, &mut api, &conn);
+                    sweep_seen = Some((key, Instant::now()));
+                }
+            }
             Ok(())
         })();
         match step {
@@ -1080,6 +1099,16 @@ mod tests {
         ))
         .unwrap();
         let j = status_json(&c, &conn, false).unwrap();
+        // the stored sweep amount shows only while the sweep applies and nothing is in flight
+        db::set(&conn, "sweep_now", "1765000001 150000000").unwrap();
+        assert!(status_json(&c, &conn, true).unwrap()["terms"]["sweep_now"].is_null());
+        let on = Config::parse(&t.replace("include_self=true\n", "").replace("[payout]", "[payout]\nsweep=true"), std::path::Path::new("/tmp/c.toml")).unwrap();
+        let terms = status_json(&on, &conn, true).unwrap()["terms"].clone();
+        assert_eq!(terms["sweep"], true);
+        assert_eq!(terms["sweep_now"], base_units(150000000));
+        assert_eq!(terms["sweep_now_at"], 1765000001000i64);
+        conn.execute("UPDATE payouts SET status='pending'", []).unwrap();
+        assert!(status_json(&on, &conn, true).unwrap()["terms"]["sweep_now"].is_null());
         drop(conn);
         let _ = std::fs::remove_file(&path);
         assert_eq!(j["validator"]["name"], "geop5");

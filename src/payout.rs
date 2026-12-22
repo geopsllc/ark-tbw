@@ -324,6 +324,12 @@ fn surplus(balance: u64, accounts: &BTreeMap<String, i64>, reserve: u64) -> u64 
     (balance as i128 - owed - reserve as i128).max(0) as u64
 }
 
+/// What the validator's last block paid.
+fn last_block(conn: &Connection) -> Result<u64> {
+    let v: Option<i64> = conn.query_row("SELECT reward + fee FROM blocks ORDER BY height DESC LIMIT 1", [], |r| r.get(0)).optional()?;
+    Ok(v.unwrap_or(0) as u64)
+}
+
 /// payout.sweep: how much the validator wallet (holding `balance`, read before this call) can
 /// send to the keep address on top of the keep. Kept back: all unpaid rewards, the blocks forged
 /// after the last processed one (the ledger does not know them yet), and one block more in case
@@ -338,8 +344,20 @@ pub fn sweepable(cfg: &Config, me: &Me, api: &mut Api, conn: &Connection, balanc
     }
     let last = db::get_u64(conn, "last_height")?.unwrap_or(0);
     let later: u64 = api.forged_since(&me.address, last + 1)?.iter().map(|b| ((b.reward + b.fee) / WEI_PER_UNIT) as u64).sum();
-    let one: i64 = conn.query_row("SELECT reward + fee FROM blocks ORDER BY height DESC LIMIT 1", [], |r| r.get(0)).optional()?.unwrap_or(0);
-    Ok(surplus(balance, &ledger(conn)?, later + one as u64))
+    Ok(surplus(balance, &ledger(conn)?, later + last_block(conn)?))
+}
+
+/// Store about what a payout would sweep now, for  status --json  (meta sweep_now: "unix-seconds
+/// units"). One request: blocks the ledger does not know yet are not looked up as `sweepable` does.
+/// Nothing is stored when the sweep does not apply or while a payout is in flight.
+pub fn store_sweep_now(cfg: &Config, me: &Me, api: &mut Api, conn: &Connection) -> Result<()> {
+    if !cfg.sweeps(&me.address) || pending_payout(conn)?.is_some() {
+        conn.execute("DELETE FROM meta WHERE key='sweep_now'", [])?;
+        return Ok(());
+    }
+    let wallet = api.wallet(&me.address)?.ok_or_else(|| anyhow!("payout wallet not found"))?;
+    let extra = surplus((wallet.balance / WEI_PER_UNIT) as u64, &ledger(conn)?, last_block(conn)?);
+    db::set(conn, "sweep_now", &format!("{} {extra}", db::now()))
 }
 
 pub fn pending_payout(conn: &Connection) -> Result<Option<i64>> {
