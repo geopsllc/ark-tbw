@@ -310,16 +310,16 @@ fn cmd_check(cfg: &Config) -> Result<()> {
         println!("            from height {h}: share {}, keep {}", fmt_pct(*bps), fmt_pct(BPS - bps));
     }
     if cfg.sweeps(&d.address) {
-        let to = cfg.payee(cfg.main_keep());
-        println!("sweep       on: every live payout also sends what the wallet holds beyond what is owed to {to}");
+        let mut now = String::new();
         if cfg.db_path().exists() {
             let c = db::open(&cfg.db_path())?;
             if db::get_u64(&c, "last_height")?.is_some() {
                 let me = Me { username: String::new(), address: d.address.clone(), public_key: d.public_key.clone().unwrap_or_default(), network: node.pub_key_hash };
                 let extra = payout::sweepable(cfg, &me, &mut api, &c, d.balance)?;
-                println!("            {} {} right now", fmt_ark(extra as i128), "ARK");
+                now = format!(", {} {} extra right now", fmt_ark(extra as i128), "ARK");
             }
         }
+        println!("sweep       on{now}");
     }
     for b in &cfg.broadcast {
         let mut a = Api::new(b, 0);
