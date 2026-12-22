@@ -74,6 +74,10 @@ memo = "myvalidator - true block weight"
 # Pay many voters per transaction through the MultiPayment contract (up to 205 per
 # transaction, packed by gas; every transaction is checked with eth_estimateGas first)
 multipayment = true
+# With a keep_address: every live payout also sends whatever the validator wallet holds beyond
+# what is still owed (all unpaid rewards, blocks not processed yet and one more block stay) to
+# keep_address. Any other coins in that wallet go too, stake included. Off by default.
+sweep = false
 # Gas price in gwei (default: the network minimum, 5)
 # gas_price = 5
 # Refuse to sign any transaction whose fee (gas limit x gas price) is above this (ARK).
